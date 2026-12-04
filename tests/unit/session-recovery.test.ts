@@ -50,6 +50,51 @@ function refreshCalls(calls: Array<{ path: string }>): number {
 }
 
 describe("session recovery", () => {
+  it("recovers a protected current-user request after login", async () => {
+    saveSession(OLD);
+    const { calls } = mockFetch({
+      "GET /api/v1/users/me": (call) =>
+        call.headers.get("Authorization") === "Bearer fresh-access"
+          ? json(USER)
+          : json({ error: "unauthorized" }, 401),
+      "POST /api/v1/auth/refresh": () => json(FRESH),
+    });
+
+    await expect(authApi.getCurrentUser(OLD.access_token)).resolves.toMatchObject({ id: USER.id });
+    expect(refreshCalls(calls)).toBe(1);
+  });
+
+  it.each(["caller", "session", "timeout"] as const)(
+    "preserves %s cancellation during an HTTP error body",
+    async (reason) => {
+      saveSession(OLD);
+      vi.useFakeTimers();
+      const caller = new AbortController();
+      const before = [getAccessToken(), getRefreshToken()];
+      vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init: RequestInit = {}) =>
+        new Response(new ReadableStream({
+          start(controller) {
+            init.signal?.addEventListener("abort", () => {
+              controller.error(new DOMException("aborted", "AbortError"));
+            }, { once: true });
+          },
+        }), { status: 500 })));
+      const pending = authorizedRequest("/api/v1/reads", OLD.access_token, {
+        signal: caller.signal,
+      }).catch((error: unknown) => error);
+      await Promise.resolve();
+      await Promise.resolve();
+      if (reason === "caller") caller.abort();
+      else if (reason === "session") clearSession();
+      else await vi.advanceTimersByTimeAsync(30_000);
+
+      expect(classifyError(await pending).kind).toBe(reason === "timeout" ? "timeout" : "cancelled");
+      if (reason !== "session") {
+        expect([getAccessToken(), getRefreshToken()]).toEqual(before);
+      }
+    },
+  );
+
   it("refreshes an expired access token and retries the protected request once", async () => {
     saveSession(OLD);
     const { calls } = mockFetch({

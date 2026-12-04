@@ -8,7 +8,6 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  ApiConfigurationError,
   ApiHttpError,
   ApiResponseError,
   SessionExpiredError,
@@ -506,6 +505,24 @@ describe("the QR scanner", () => {
     list = vi.fn(async (): Promise<string[]> => []);
   }
 
+  it("ignores camera startup completion after stop", async () => {
+    const starting = deferred<void>();
+    const scanner = new FakeScanner();
+    vi.spyOn(scanner, "start").mockReturnValue(starting.promise);
+    const app = new App(scanner, new FakeStorage());
+    const start = document.getElementById("startBtn") as HTMLButtonElement;
+    const stop = document.getElementById("stopBtn") as HTMLButtonElement;
+    start.click();
+    app.stop();
+    starting.resolve();
+    await flush();
+
+    expect(start.disabled).toBe(false);
+    expect(stop.disabled).toBe(true);
+    expect(document.getElementById("scannerStatus")!.textContent)
+      .toBe("Cámara detenida. Iniciá para leer un código.");
+  });
+
   it("does not add a code locally when persistence was rejected", async () => {
     const scanner = new FakeScanner();
     const storage = new FakeStorage();
@@ -560,7 +577,7 @@ describe("the QR scanner", () => {
 });
 
 describe("reporting a scanned code", () => {
-  it("posts through the shared authorized request", async () => {
+  it("posts through the shared transport without session credentials", async () => {
     const { calls } = mockFetch({ "POST /api/v1/qr": () => new Response(null, { status: 204 }) });
 
     await new APICodeReporter("http://api.test/api/v1/qr").report("CODE-1");
@@ -570,12 +587,16 @@ describe("reporting a scanned code", () => {
     expect(calls[0].body).toMatchObject({ code: "CODE-1" });
   });
 
-  it("refuses a destination outside the configured API", async () => {
-    const fetchSpy = vi.fn();
+  it("preserves external QR adapters without bearer credentials", async () => {
+    const fetchSpy = vi.fn(async (_input: RequestInfo | URL, _init: RequestInit = {}) =>
+      new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetchSpy);
 
-    await expect(new APICodeReporter("https://elsewhere.test/qr").report("CODE-1")).rejects.toBeInstanceOf(ApiConfigurationError);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    await new APICodeReporter("https://adapter.example.test/qr").report("QR-123");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchSpy.mock.calls[0];
+    expect(url).toBe("https://adapter.example.test/qr");
+    expect(new Headers(init?.headers).has("Authorization")).toBe(false);
   });
 
   it("does not log the failing payload", async () => {

@@ -37,12 +37,15 @@ export class App {
     });
 
     this.startBtn.addEventListener("click", async () => {
+      const generation = this.generation;
       this.startBtn.disabled = true;
       try {
         await this.scanner.start();
+        if (generation !== this.generation) return;
         this.stopBtn.disabled = false;
         this.setScannerStatus("Cámara activa. Alineá un código dentro del marco.");
       } catch {
+        if (generation !== this.generation) return;
         this.startBtn.disabled = false;
         this.setScannerStatus("No se pudo iniciar la cámara. Revisá el permiso del navegador.");
       }
@@ -76,10 +79,12 @@ export class App {
   }
 
   async refreshList(): Promise<void> {
+    const generation = this.generation;
     let codes: string[];
     try {
       codes = await this.storage.list();
     } catch {
+      if (generation !== this.generation) return;
       const errorState = document.createElement("li");
       errorState.className = "empty-state";
       errorState.textContent = "No se pudieron cargar las lecturas guardadas.";
@@ -87,6 +92,7 @@ export class App {
       this.setScannerStatus("No se pudieron cargar las lecturas guardadas.");
       return;
     }
+    if (generation !== this.generation) return;
 
     if (codes.length === 0) {
       const emptyState = document.createElement("li");
@@ -124,8 +130,8 @@ export class App {
       if (generation !== this.generation) return;
 
       await this.refreshList();
-      this.setScannerStatus(`Código detectado: ${code}`);
       if (generation !== this.generation) return;
+      this.setScannerStatus(`Código detectado: ${code}`);
 
       if (this.onScan) {
         try {
@@ -147,9 +153,10 @@ export class App {
           }
           try {
             await this.reporter.report(code);
+            if (generation !== this.generation) return;
             if (this.reportStatusEl) this.reportStatusEl.textContent = `Enviado: ${code}`;
           } catch (error) {
-            if (this.reportStatusEl && !isSilentError(error)) {
+            if (generation === this.generation && this.reportStatusEl && !isSilentError(error)) {
               this.reportStatusEl.textContent = `No se pudo enviar ${code}. Revisá la URL.`;
             }
           }

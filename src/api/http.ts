@@ -28,6 +28,19 @@ export function apiBaseUrl(): string {
   return configured;
 }
 
+/** Optional QR adapters are unauthenticated: never forward session credentials or refresh them. */
+export async function unauthenticatedRequest(url: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.delete("Authorization");
+  const { response, guard } = await openRequest(url, { ...init, headers, credentials: "omit" }, "", null);
+  try {
+    if (!response.ok) throw await httpError(response, null, guard);
+    return await settleResponse(response, null, guard);
+  } finally {
+    guard.cleanup();
+  }
+}
+
 /**
  * The one authenticated request seam: it recovers an expired access token once, reuses the current
  * token when another request already rotated it, and discards any answer that belongs to a session
@@ -51,7 +64,7 @@ export async function authorizedRequest(path: string, accessToken: string, init:
 
   if (first.response.status !== 401) {
     try {
-      throw await httpError(first.response);
+      throw await httpError(first.response, sessionId, first.guard);
     } finally {
       first.guard.cleanup();
     }
@@ -60,6 +73,7 @@ export async function authorizedRequest(path: string, accessToken: string, init:
   let reuseCurrentToken = false;
   try {
     const code = await readErrorCode(first.response);
+    assertRequestActive(sessionId, first.guard);
     const canRecover =
       sessionId !== null &&
       code === "unauthorized" &&
@@ -105,6 +119,7 @@ export async function authorizedRequest(path: string, accessToken: string, init:
 
   try {
     const retryCode = await readErrorCode(retry.response);
+    assertRequestActive(sessionId, retry.guard);
     if (retry.response.status === 401 && retryCode === "unauthorized") {
       if (sessionId !== null && getSessionSnapshot()?.id === sessionId) {
         expireSession(sessionId);
@@ -112,8 +127,9 @@ export async function authorizedRequest(path: string, accessToken: string, init:
       }
       throw new SessionChangedError();
     }
-    throw await httpError(retry.response);
+    throw new ApiHttpError(retry.response.status, retryCode);
   } finally {
+    discard(retry.response);
     retry.guard.cleanup();
   }
 }
@@ -163,6 +179,14 @@ interface OpenedRequest {
   guard: GuardedSignal;
 }
 
+function assertRequestActive(sessionId: number | null, guard: GuardedSignal): void {
+  if (sessionId !== null && getSessionSnapshot()?.id !== sessionId) {
+    throw new SessionChangedError();
+  }
+  if (guard.timedOut()) throw new AppError("timeout");
+  if (guard.signal.aborted) throw new SessionChangedError();
+}
+
 async function openRequest(
   url: string,
   init: RequestInit,
@@ -184,6 +208,7 @@ async function openRequest(
 
   try {
     const response = await fetch(url, { ...init, headers, signal: guard.signal });
+    assertRequestActive(sessionId, guard);
     return { response, guard };
   } catch (error) {
     guard.cleanup();
@@ -211,19 +236,12 @@ async function settleResponse(
   try {
     buffer = await response.arrayBuffer();
   } catch (error) {
-    if (sessionId !== null && getSessionSnapshot()?.id !== sessionId) {
-      throw new SessionChangedError();
-    }
-    if (guard.timedOut()) {
-      throw new AppError("timeout");
-    }
+    assertRequestActive(sessionId, guard);
     const classified = classifyError(error);
     throw classified.kind === "unknown" ? new ApiResponseError() : classified;
   }
 
-  if (sessionId !== null && getSessionSnapshot()?.id !== sessionId) {
-    throw new SessionChangedError();
-  }
+  assertRequestActive(sessionId, guard);
 
   return new Response(buffer.byteLength > 0 ? buffer : null, {
     status: response.status,
@@ -232,10 +250,14 @@ async function settleResponse(
   });
 }
 
-async function httpError(response: Response): Promise<ApiHttpError> {
-  const code = await readErrorCode(response);
-  discard(response);
-  return new ApiHttpError(response.status, code);
+async function httpError(response: Response, sessionId: number | null, guard: GuardedSignal): Promise<ApiHttpError> {
+  try {
+    const code = await readErrorCode(response);
+    assertRequestActive(sessionId, guard);
+    return new ApiHttpError(response.status, code);
+  } finally {
+    discard(response);
+  }
 }
 
 export async function readErrorCode(response: Response): Promise<string | undefined> {

@@ -8,6 +8,7 @@ import {
   classifyError,
   readJson,
 } from "./errors.js";
+import { authorizedRequest } from "./http.js";
 
 export {
   ApiConfigurationError,
@@ -245,11 +246,8 @@ export async function refresh(refreshToken: string, init: RequestInit = {}): Pro
 }
 
 export async function getCurrentUser(accessToken: string): Promise<User> {
-  const response = await request("/api/v1/users/me", {
-    method: "GET",
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  return parseUser(response);
+  const response = await authorizedRequest("/api/v1/users/me", accessToken);
+  return parseUser(await readJson(response));
 }
 
 export async function logout(accessToken: string): Promise<void> {

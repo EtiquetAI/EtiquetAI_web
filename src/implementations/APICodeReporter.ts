@@ -1,11 +1,10 @@
 import { ApiConfigurationError } from "../api/errors.js";
-import { apiBaseUrl, authorizedRequest } from "../api/http.js";
+import { unauthenticatedRequest } from "../api/http.js";
 import { QRCodeReporter } from "../abstracts/QRCodeReporter.js";
 
 /**
- * Sends every scanned code to the configured API. The destination must belong
- * to the backend the application is configured against; the request then shares
- * the same error classification and connectivity policy as the rest of the API.
+ * Optional QR adapters keep their existing unauthenticated contract while sharing
+ * the application's timeout and error policy. Session credentials are never sent.
  */
 export class APICodeReporter extends QRCodeReporter {
   constructor(readonly url: string) {
@@ -16,7 +15,7 @@ export class APICodeReporter extends QRCodeReporter {
     if (!this.url) return;
     const target = this.target();
 
-    await authorizedRequest(`${target.pathname}${target.search}`, "", {
+    await unauthenticatedRequest(target.href, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ code, timestamp: new Date().toISOString() }),
@@ -24,16 +23,12 @@ export class APICodeReporter extends QRCodeReporter {
   }
 
   private target(): URL {
-    let base: URL;
     let target: URL;
     try {
-      base = new URL(apiBaseUrl());
-      target = new URL(this.url, base);
+      target = new URL(this.url, import.meta.env.VITE_API_BASE_URL || window.location.href);
+      if (target.protocol !== "http:" && target.protocol !== "https:") throw new Error("Unsupported protocol");
     } catch {
       throw new ApiConfigurationError("La URL de envío no es válida.");
-    }
-    if (target.origin !== base.origin) {
-      throw new ApiConfigurationError("La URL de envío debe pertenecer al backend configurado.");
     }
     return target;
   }

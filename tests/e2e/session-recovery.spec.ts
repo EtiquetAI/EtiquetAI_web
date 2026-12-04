@@ -1,4 +1,4 @@
-import { test, expect, restoreSession, user } from "./fixtures";
+import { test, expect, API_ORIGIN, openLogin, restoreSession, tokens, user } from "./fixtures";
 
 test("clears the local session at once and orders the next login after the slow logout", async ({ page, api }) => {
   await restoreSession(page);
@@ -75,4 +75,44 @@ test("keeps the tokens and explains a transient failure while restoring", async 
   );
   await expect(page.locator("#email")).toBeVisible();
   expect(await page.evaluate(() => sessionStorage.getItem("refresh_token"))).toBe("test-refresh");
+});
+
+test("recovers a protected401 immediately after login without blaming credentials", async ({ page, context, api }) => {
+  await context.route(`${API_ORIGIN}/api/v1/users/me`, async (route) => {
+    if (route.request().headers().authorization === `Bearer ${tokens.access_token}`) {
+      api.expectResourceError(route.request().url(), "401");
+      return route.fulfill({ status: 401, json: { error: "unauthorized" } });
+    }
+    return route.fallback();
+  });
+  await context.route(`${API_ORIGIN}/api/v1/auth/refresh`, (route) => route.fulfill({
+    json: { ...tokens, access_token: "recovered-access", refresh_token: "rotated-refresh" },
+  }));
+  await openLogin(page);
+  await page.locator("#loginButton").click();
+  await expect(page.locator("#loginError")).toBeHidden();
+  await expect(page.getByRole("button", { name: "Cerrar sesión", exact: true })).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("access_token"))).toBe("recovered-access");
+});
+
+test("logout during camera permission cannot reactivate scanner controls", async ({ page }) => {
+  await page.addInitScript(() => {
+    const state = window as unknown as { resolveCamera: () => void; cameraRequested: boolean; cameraStopped: boolean };
+    Object.defineProperty(navigator, "mediaDevices", { value: {
+      getUserMedia: () => new Promise((resolve) => {
+        state.cameraRequested = true;
+        state.resolveCamera = () => resolve({
+          getTracks: () => [{ stop: () => { state.cameraStopped = true; } }],
+        });
+      }),
+    } });
+  });
+  await restoreSession(page);
+  await page.locator("#startBtn").click();
+  await page.waitForFunction(() => (window as unknown as { cameraRequested: boolean }).cameraRequested);
+  await page.getByRole("button", { name: "Cerrar sesión", exact: true }).click();
+  await page.evaluate(() => (window as unknown as { resolveCamera: () => void }).resolveCamera());
+  await page.waitForFunction(() => (window as unknown as { cameraStopped: boolean }).cameraStopped);
+  await expect(page.locator("#stopBtn")).toBeDisabled();
+  await expect(page.locator("#scannerStatus")).toHaveText("Cámara detenida. Iniciá para leer un código.");
 });
