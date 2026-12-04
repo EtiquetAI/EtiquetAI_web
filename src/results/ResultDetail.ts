@@ -1,3 +1,4 @@
+import { errorMessage, isSilentError } from "../api/errors.js";
 import type { EditableField, ExtraLabel, LabelRead } from "../api/reads.js";
 import { loadImageUrl } from "./ImageCache.js";
 import { createReviewForm } from "./ReviewForm.js";
@@ -17,6 +18,8 @@ export interface DetailOptions {
   onSaved: (read: LabelRead) => void;
   notify?: (message: string, tone: "neutral" | "error") => void;
 }
+
+const UNKNOWN_ISSUE_LABEL = "Motivo no reconocido.";
 
 /**
  * Without `options` the detail is read-only. With them, an image read also
@@ -124,18 +127,19 @@ function issueList(issues: string[], rowId: string, linkToFields: boolean): HTML
   list.className = "result-detail-list";
   for (const code of issues) {
     const item = document.createElement("li");
-    item.dataset.issue = code;
-    const field = issueField(code);
-    if (linkToFields && field !== null) {
+    const label = describeIssue(code);
+    if (label !== UNKNOWN_ISSUE_LABEL) item.dataset.issue = code;
+    const knownField = issueField(code);
+    if (linkToFields && knownField !== null) {
       const link = document.createElement("button");
       link.type = "button";
       link.className = "issue-link";
-      link.textContent = describeIssue(code);
-      link.title = `Ir al campo ${fieldLabel(field)}`;
-      link.addEventListener("click", () => focusReviewField(rowId, field));
+      link.textContent = label;
+      link.title = `Ir al campo ${fieldLabel(knownField)}`;
+      link.addEventListener("click", () => focusReviewField(rowId, knownField));
       item.appendChild(link);
     } else {
-      item.textContent = describeIssue(code);
+      item.textContent = label;
     }
     list.appendChild(item);
   }
@@ -236,14 +240,16 @@ function imagePreview(row: LabelRead, options: DetailOptions): HTMLElement {
 
   loadImageUrl(row.image_id, token).then(
     (url) => {
+      if (!figure.isConnected) return;
       const image = document.createElement("img");
       image.src = url;
       image.alt = `Imagen original de ${row.filename ?? "la etiqueta"}`;
       image.loading = "lazy";
       status.replaceWith(image);
     },
-    () => {
-      status.textContent = "No se pudo cargar la imagen original.";
+    (error) => {
+      if (!figure.isConnected || isSilentError(error)) return;
+      status.textContent = errorMessage(error, "No se pudo cargar la imagen original.");
       status.classList.add("is-error");
     },
   );

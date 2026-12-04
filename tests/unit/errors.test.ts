@@ -8,6 +8,8 @@ import {
   errorMessage,
   readJson,
 } from "../../src/api/errors.js";
+import { describeIssue, describeRejection } from "../../src/results/status.js";
+import { describeOcrState } from "../../src/upload/ocrState.js";
 
 describe("shared safe error policy", () => {
   it.each([
@@ -47,5 +49,17 @@ describe("shared safe error policy", () => {
   it("classifies malformed successful JSON as an invalid response, not connectivity", async () => {
     await expect(readJson(new Response("<html>internal details</html>"))).rejects.toBeInstanceOf(ApiResponseError);
     expect(await readJson(new Response('{"ok":true}'))).toEqual({ ok: true });
+  });
+
+  it("keeps shared presentation helpers safe for every caller", () => {
+    expect(describeIssue("missing_INTERNAL-SECRET")).toBe("Motivo no reconocido.");
+    expect(describeIssue("INTERNAL-SECRET")).toBe("Motivo no reconocido.");
+    expect(describeRejection("INTERNAL-SECRET")).toBe("no se pudo procesar el archivo");
+    expect(describeOcrState({
+      id: "image-1", filename: "fixture.png", mime_type: "image/png", size_bytes: 1,
+      status: "failed", created_at: "2026-01-01T00:00:00Z",
+      ocr_status: "failed", ocr_error: "INTERNAL-SECRET",
+    })?.detail)
+      .toBe("El OCR no pudo completar el procesamiento de esta imagen.");
   });
 });

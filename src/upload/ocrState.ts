@@ -24,14 +24,14 @@ export function describeOcrState(image: UploadedImage): OcrStateView | null {
         label: "No se pudo encolar",
         tone: "danger",
         settled: true,
-        detail: image.ocr_error ?? "La imagen se guardó pero no llegó al OCR.",
+        detail: "La imagen se guardó pero no llegó al OCR.",
       };
     case "failed":
       return {
         label: "El OCR falló",
         tone: "danger",
         settled: true,
-        detail: image.ocr_error,
+        detail: "El OCR no pudo completar el procesamiento de esta imagen.",
       };
     case "done":
       return describeFinished(image);

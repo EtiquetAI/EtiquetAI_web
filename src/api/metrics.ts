@@ -1,3 +1,4 @@
+import { ApiResponseError, readJson } from "./errors.js";
 import { authorizedRequest, isRecord } from "./http.js";
 
 export interface MetricsSummary {
@@ -36,7 +37,7 @@ function rate(value: unknown): number | null {
 
 export function parseSummary(payload: unknown): MetricsSummary {
   if (!isRecord(payload) || !isRecord(payload.images) || !isRecord(payload.reads) || !isRecord(payload.timing)) {
-    throw new Error("La API devolvió una respuesta inválida.");
+    throw new ApiResponseError();
   }
   const { images, reads, timing } = payload;
   return {
@@ -62,7 +63,7 @@ export function parseSummary(payload: unknown): MetricsSummary {
 export async function getMetricsSummary(accessToken: string, since?: string): Promise<MetricsSummary> {
   const query = since ? `?since=${encodeURIComponent(since)}` : "";
   const response = await authorizedRequest(`/api/v1/metrics/summary${query}`, accessToken, { method: "GET" });
-  return parseSummary(await response.json());
+  return parseSummary(await readJson(response));
 }
 
 export const metricsApi = { getMetricsSummary };

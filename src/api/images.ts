@@ -1,3 +1,4 @@
+import { ApiResponseError, readJson } from "./errors.js";
 import { authorizedRequest, isNonEmptyString, isRecord } from "./http.js";
 import { parseOcrStatus, parseValidationStatus, type OcrStatus, type ValidationStatus } from "./vision.js";
 
@@ -61,7 +62,7 @@ function parseImage(payload: unknown): UploadedImage {
     typeof payload.size_bytes !== "number" ||
     !isNonEmptyString(payload.created_at)
   ) {
-    throw new Error("La API devolvió una respuesta inválida.");
+    throw new ApiResponseError();
   }
 
   const image: UploadedImage = {
@@ -146,15 +147,15 @@ export async function uploadImage(file: File, accessToken: string, batchId?: str
     body: form,
   });
 
-  return parseImage(await response.json());
+  return parseImage(await readJson(response));
 }
 
 export async function listImages(accessToken: string): Promise<UploadedImage[]> {
   const response = await authorizedRequest("/api/v1/images", accessToken, { method: "GET" });
-  const payload: unknown = await response.json();
+  const payload: unknown = await readJson(response);
 
   if (!Array.isArray(payload)) {
-    throw new Error("La API devolvió una respuesta inválida.");
+    throw new ApiResponseError();
   }
   return payload.map(parseImage);
 }
@@ -166,10 +167,10 @@ export async function listImagesByIDs(imageIDs: string[], accessToken: string): 
   const wanted = new Set(imageIDs);
   const query = new URLSearchParams({ ids: imageIDs.join(",") });
   const response = await authorizedRequest(`/api/v1/images?${query.toString()}`, accessToken, { method: "GET" });
-  const payload: unknown = await response.json();
+  const payload: unknown = await readJson(response);
 
   if (!Array.isArray(payload)) {
-    throw new Error("La API devolvió una respuesta inválida.");
+    throw new ApiResponseError();
   }
   return payload.map(parseImage).filter((image) => wanted.has(image.id));
 }
@@ -189,9 +190,9 @@ export async function uploadBatchZip(file: File, accessToken: string): Promise<B
   form.append("file", file);
 
   const response = await authorizedRequest("/api/v1/images/batch", accessToken, { method: "POST", body: form });
-  const payload: unknown = await response.json();
+  const payload: unknown = await readJson(response);
   if (!isRecord(payload) || !isNonEmptyString(payload.batch_id) || !Array.isArray(payload.accepted)) {
-    throw new Error("La API devolvió una respuesta inválida.");
+    throw new ApiResponseError();
   }
   return {
     batch_id: payload.batch_id,
@@ -203,14 +204,14 @@ export async function uploadBatchZip(file: File, accessToken: string): Promise<B
 
 export async function retryImage(id: string, accessToken: string): Promise<UploadedImage> {
   const response = await authorizedRequest(`/api/v1/images/${encodeURIComponent(id)}/retry`, accessToken, { method: "POST" });
-  return parseImage(await response.json());
+  return parseImage(await readJson(response));
 }
 
 export async function retryFailedImages(accessToken: string): Promise<RetryReport> {
   const response = await authorizedRequest("/api/v1/images/retry-failed", accessToken, { method: "POST" });
-  const payload: unknown = await response.json();
+  const payload: unknown = await readJson(response);
   if (!isRecord(payload) || !Array.isArray(payload.images)) {
-    throw new Error("La API devolvió una respuesta inválida.");
+    throw new ApiResponseError();
   }
   return {
     retried: typeof payload.retried === "number" ? payload.retried : payload.images.length,

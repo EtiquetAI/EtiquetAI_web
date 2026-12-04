@@ -1,4 +1,4 @@
-import { ApiHttpError } from "../api/auth.js";
+import { errorMessage, isSilentError } from "../api/errors.js";
 import { EDITABLE_FIELDS, readsApi, type EditableField, type LabelRead, type ReadChanges } from "../api/reads.js";
 import { doubtfulFields, fieldLabel } from "./status.js";
 
@@ -15,20 +15,34 @@ function currentValue(row: LabelRead, field: EditableField): string {
   return row[field] ?? NO_VALUE;
 }
 
+interface HttpFailure {
+  status: number;
+  code?: string;
+}
+
+/** Reads the shape the API layer throws, whatever class carries it. */
+function httpFailure(error: unknown): HttpFailure | null {
+  if (typeof error !== "object" || error === null) return null;
+  const status = (error as { status?: unknown }).status;
+  if (typeof status !== "number") return null;
+  const code = (error as { code?: unknown }).code;
+  return { status, code: typeof code === "string" ? code : undefined };
+}
+
+function sessionEnded(error: unknown): boolean {
+  if (isSilentError(error)) return true;
+  const failure = httpFailure(error);
+  return failure?.status === 401 || failure?.code === "unauthorized";
+}
+
 export function describeSaveError(error: unknown): string {
-  if (error instanceof ApiHttpError) {
-    switch (error.code) {
-      case "invalid_value":
-        return "Algún valor es demasiado largo o tiene caracteres no permitidos.";
-      case "nothing_to_update":
-        return "No hay cambios para guardar.";
-      case "unauthorized":
-        return "Tu sesión expiró. Volvé a iniciar sesión.";
-    }
-    if (error.status === 404) return "La lectura ya no existe. Actualizá la tabla.";
-    return `La API rechazó el cambio (HTTP ${error.status}).`;
+  const failure = httpFailure(error);
+  if (failure !== null && failure.status < 500) {
+    if (failure.code === "invalid_value") return "Algún valor es demasiado largo o tiene caracteres no permitidos.";
+    if (failure.code === "nothing_to_update") return "No hay cambios para guardar.";
+    if (failure.status === 404) return "La lectura ya no existe. Actualizá la tabla.";
   }
-  return error instanceof Error ? error.message : "No se pudo guardar el cambio.";
+  return errorMessage(error, "No se pudo guardar el cambio.");
 }
 
 /**
@@ -145,10 +159,8 @@ export function createReviewForm(row: LabelRead, options: ReviewFormOptions): HT
       options.onSaved(updated);
     } catch (error) {
       busy = false;
-      state.textContent = describeSaveError(error);
-      options.notify?.(describeSaveError(error), "error");
       refreshState();
-      state.textContent = describeSaveError(error);
+      state.textContent = sessionEnded(error) ? "" : describeSaveError(error);
     }
   }
 
