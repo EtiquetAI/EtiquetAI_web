@@ -1,17 +1,46 @@
+# Dependencies and build output.
 node_modules/
 dist/
+/.vite/
+/.vercel/
+*.tsbuildinfo
+
+# Environment files.
+# .env and .env.* are ignored because they can hold real credentials.
 .env
 .env.*
 !.env.example
-.DS_Store
-.codegraph/
-
-# Local design-tool metadata and reference notes (not published).
-/.impeccable/
-/DESIGN.md
-/PRODUCT.md
+!.env.*.example
 
 # Generated browser-test artifacts.
 /playwright-report/
 /test-results/
 /blob-report/
+/coverage/
+
+# Runtime and temporary files.
+*.log
+tmp/
+*.tmp
+
+# Editors and operating-system files.
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Local tool metadata and planning (not published).
+.codegraph/
+.opencode/
+.engram/
+/odd/
+/.atl/
+/AGENTS.md
+
+# Local design-tool metadata and reference notes (not published).
+/.impeccable/
+/DESIGN.md
+/PRODUCT.md
