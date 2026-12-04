@@ -1,3 +1,21 @@
+import {
+  ApiConfigurationError,
+  ApiHttpError,
+  ApiNetworkError,
+  ApiResponseError,
+  AppError,
+  SessionChangedError,
+  classifyError,
+  readJson,
+} from "./errors.js";
+
+export {
+  ApiConfigurationError,
+  ApiHttpError,
+  ApiNetworkError,
+  ApiResponseError,
+} from "./errors.js";
+
 export type UserRole = "USER" | "ADMIN";
 
 export interface TokenResponse {
@@ -22,38 +40,7 @@ export interface RegisterRequest {
   password: string;
 }
 
-export class ApiHttpError extends Error {
-  readonly status: number;
-  readonly code?: string;
-
-  constructor(status: number, code?: string) {
-    super(`API request failed with status ${status}`);
-    this.name = "ApiHttpError";
-    this.status = status;
-    this.code = code;
-  }
-}
-
-export class ApiNetworkError extends Error {
-  constructor() {
-    super("Unable to connect to the API");
-    this.name = "ApiNetworkError";
-  }
-}
-
-export class ApiConfigurationError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ApiConfigurationError";
-  }
-}
-
-class ApiResponseError extends Error {
-  constructor() {
-    super("The API returned an invalid response");
-    this.name = "ApiResponseError";
-  }
-}
+const REQUEST_TIMEOUT_MS = 30_000;
 
 function getApiBaseUrl(): string {
   const configuredBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, "");
@@ -79,42 +66,78 @@ async function request(path: string, init: RequestInit = {}): Promise<unknown> {
   const headers = new Headers(init.headers);
   headers.set("Accept", "application/json");
 
-  let response: Response;
+  const callerSignal = init.signal;
+  const controller = new AbortController();
+  let timedOut = false;
+  const abortFromCaller = (): void => controller.abort();
+
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener("abort", abortFromCaller, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
+
   try {
-    response = await fetch(url, { ...init, headers });
-  } catch {
-    throw new ApiNetworkError();
-  }
+    let response: Response;
+    try {
+      response = await fetch(url, { ...init, headers, signal: controller.signal });
+    } catch (error) {
+      throw requestFailure(error, timedOut, callerSignal);
+    }
 
-  let body: unknown;
-  try {
-    body = await readResponseBody(response);
-  } catch {
-    throw new ApiNetworkError();
-  }
+    if (!response.ok) {
+      let payload: unknown;
+      try {
+        payload = await readJson(response);
+      } catch (error) {
+        if (timedOut) {
+          throw new AppError("timeout");
+        }
+        if (callerSignal?.aborted) {
+          throw requestFailure(error, timedOut, callerSignal);
+        }
+      }
+      if (timedOut) {
+        throw new AppError("timeout");
+      }
+      throw new ApiHttpError(response.status, readErrorCode(payload));
+    }
 
-  if (!response.ok) {
-    throw new ApiHttpError(response.status, readErrorCode(body));
-  }
+    if (response.status === 204) {
+      return undefined;
+    }
 
-  return body;
+    try {
+      return await readJson(response);
+    } catch (error) {
+      if (timedOut) {
+        throw new AppError("timeout");
+      }
+      throw error;
+    }
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", abortFromCaller);
+  }
 }
 
-async function readResponseBody(response: Response): Promise<unknown> {
-  if (response.status === 204) {
-    return undefined;
+function requestFailure(error: unknown, timedOut: boolean, callerSignal?: AbortSignal | null): AppError {
+  if (timedOut) {
+    return new AppError("timeout");
   }
 
-  const text = await response.text();
-  if (!text) {
-    return undefined;
+  const classified = classifyError(error);
+  if (callerSignal?.aborted) {
+    return classified.kind === "cancelled" ? classified : new SessionChangedError();
   }
-
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
-    return undefined;
-  }
+  return classified.kind === "unknown" ? new ApiNetworkError() : classified;
 }
 
 function readErrorCode(payload: unknown): string | undefined {
@@ -154,7 +177,7 @@ function isUserRole(value: unknown): value is UserRole {
   return value === "USER" || value === "ADMIN";
 }
 
-function parseUser(payload: unknown): User {
+export function parseUser(payload: unknown): User {
   if (
     !isRecord(payload) ||
     !isNonEmptyString(payload.id) ||
@@ -181,10 +204,17 @@ function parseUser(payload: unknown): User {
   return user;
 }
 
-async function postJson(path: string, body: Record<string, string>): Promise<unknown> {
+async function postJson(
+  path: string,
+  body: Record<string, string>,
+  init: RequestInit = {},
+): Promise<unknown> {
+  const headers = new Headers(init.headers);
+  headers.set("Content-Type", "application/json");
   return request(path, {
+    ...init,
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body),
   });
 }
@@ -209,8 +239,8 @@ export async function register(input: RegisterRequest): Promise<User> {
   return parseUser(response);
 }
 
-export async function refresh(refreshToken: string): Promise<TokenResponse> {
-  const response = await postJson("/api/v1/auth/refresh", { refresh_token: refreshToken });
+export async function refresh(refreshToken: string, init: RequestInit = {}): Promise<TokenResponse> {
+  const response = await postJson("/api/v1/auth/refresh", { refresh_token: refreshToken }, init);
   return parseTokenResponse(response);
 }
 
