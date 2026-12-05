@@ -21,7 +21,8 @@ export class App {
   private reporter: QRCodeReporter | null = null;
   /** Bumped when the scanner stops, so a detection from a previous session cannot surface later. */
   private generation = 0;
-  private scanPending = false;
+  private pendingCodes = new Set<string>();
+  private saveQueue: Promise<void> = Promise.resolve();
   private lastDetection: { code: string; at: number } | null = null;
 
   constructor(scanner: Scanner, storage: QRCodeStorage, onScan?: (code: string) => Promise<void>) {
@@ -65,7 +66,8 @@ export class App {
 
   stop(): void {
     this.generation++;
-    this.scanPending = false;
+    this.pendingCodes.clear();
+    this.saveQueue = Promise.resolve();
     this.lastDetection = null;
     try {
       this.scanner.stop();
@@ -113,14 +115,18 @@ export class App {
 
   private async handleDetection(code: string): Promise<void> {
     const now = Date.now();
-    if (this.scanPending) return;
+    if (this.pendingCodes.has(code)) return;
     if (this.lastDetection?.code === code && now - this.lastDetection.at < SAME_CODE_COOLDOWN_MS) return;
 
-    this.scanPending = true;
+    this.pendingCodes.add(code);
     const generation = this.generation;
     try {
       try {
-        await this.storage.save(code);
+        const saved = this.saveQueue.then(() => {
+          if (generation === this.generation) return this.storage.save(code);
+        });
+        this.saveQueue = saved.catch(() => undefined);
+        await saved;
       } catch {
         if (generation === this.generation) {
           this.setScannerStatus(`Código detectado: ${code} — no se pudo guardar en el dispositivo.`);
@@ -137,10 +143,8 @@ export class App {
         try {
           await this.onScan(code);
         } catch (error) {
-          if (generation === this.generation && !isSilentError(error)) {
-            this.setScannerStatus(`Código detectado: ${code} — no se pudo guardar en el servidor.`);
-          }
-          return;
+          if (generation !== this.generation || isSilentError(error)) return;
+          this.setScannerStatus(`Código detectado: ${code} — no se pudo guardar en el servidor.`);
         }
         if (generation !== this.generation) return;
       }
@@ -165,7 +169,7 @@ export class App {
     } finally {
       if (generation === this.generation) {
         this.lastDetection = { code, at: Date.now() };
-        this.scanPending = false;
+        this.pendingCodes.delete(code);
       }
     }
   }

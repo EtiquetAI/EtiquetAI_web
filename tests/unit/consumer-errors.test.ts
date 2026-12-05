@@ -21,6 +21,8 @@ import { App } from "../../src/App.js";
 import { Scanner } from "../../src/abstracts/Scanner.js";
 import { QRCodeStorage } from "../../src/abstracts/QRCodeStorage.js";
 import { APICodeReporter } from "../../src/implementations/APICodeReporter.js";
+import { BrowserCameraScanner } from "../../src/implementations/BrowserCameraScanner.js";
+import { LocalStorageQRCodeStorage } from "../../src/implementations/LocalStorageQRCodeStorage.js";
 import { MetricsPanel } from "../../src/metrics/MetricsPanel.js";
 import { OcrWatcher } from "../../src/ocr/OcrWatcher.js";
 import { describeIssue } from "../../src/results/status.js";
@@ -504,6 +506,63 @@ describe("the QR scanner", () => {
     save = vi.fn(async (_code: string): Promise<void> => undefined);
     list = vi.fn(async (): Promise<string[]> => []);
   }
+
+  it("keeps distinct codes while a previous server submission is pending", async () => {
+    const scanner = new FakeScanner();
+    const storage = new LocalStorageQRCodeStorage(() => "scan-test");
+    const pending = deferred<void>();
+    const onScan = vi.fn((code: string) => code === "CODE-A" ? pending.promise : Promise.resolve());
+    new App(scanner, storage, onScan);
+    scanner.emit("CODE-A");
+    scanner.emit("CODE-B");
+    scanner.emit("CODE-A");
+    await flush();
+    expect(await storage.list()).toEqual(["CODE-B", "CODE-A"]);
+    expect(onScan.mock.calls.map(([code]) => code)).toEqual(["CODE-A", "CODE-B"]);
+    pending.resolve();
+    await flush();
+    localStorage.removeItem("qr_scanner_detected_codes:scan-test");
+  });
+
+  it("still sends to the independent adapter when primary persistence fails", async () => {
+    (document.getElementById("backendUrl") as HTMLInputElement).value = "https://adapter.example.test/qr";
+    (document.getElementById("enableReport") as HTMLInputElement).checked = true;
+    const scanner = new FakeScanner();
+    const { calls } = mockFetch({ "POST /qr": () => new Response(null, { status: 204 }) });
+    new App(scanner, new FakeStorage(), async () => { throw new ApiHttpError(500); });
+    scanner.emit("CODE-A");
+    await flush();
+    await flush();
+    expect(calls).toHaveLength(1);
+    expect(calls[0].headers.has("Authorization")).toBe(false);
+    expect(document.getElementById("scannerStatus")!.textContent).toContain("no se pudo guardar en el servidor");
+  });
+
+  it("can restart before a cancelled camera permission request settles", async () => {
+    const first = deferred<MediaStream>();
+    const second = deferred<MediaStream>();
+    const getUserMedia = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    const video = document.getElementById("video") as HTMLVideoElement;
+    vi.spyOn(video, "play").mockResolvedValue();
+    vi.spyOn(video, "pause").mockImplementation(() => undefined);
+    const stopped = vi.fn();
+    const oldStream = { getTracks: () => [{ stop: stopped }] } as unknown as MediaStream;
+    const newStream = { getTracks: () => [{ stop: vi.fn() }] } as unknown as MediaStream;
+    const scanner = new BrowserCameraScanner(video, document.createElement("canvas"));
+    const oldStart = scanner.start();
+    scanner.stop();
+    const newStart = scanner.start();
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    second.resolve(newStream);
+    await newStart;
+    first.resolve(oldStream);
+    await oldStart;
+    expect(stopped).toHaveBeenCalledTimes(1);
+    expect(video.srcObject).toBe(newStream);
+    scanner.stop();
+  });
 
   it("ignores camera startup completion after stop", async () => {
     const starting = deferred<void>();

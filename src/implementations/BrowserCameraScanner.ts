@@ -33,7 +33,11 @@ export class BrowserCameraScanner extends Scanner {
       this.video.srcObject = stream;
       await this.video.play();
       if (generation !== this.generation) {
-        this.stop();
+        stream.getTracks().forEach((track) => track.stop());
+        if (this.stream === stream) {
+          this.stream = null;
+          this.video.srcObject = null;
+        }
         return;
       }
       this.running = true;
@@ -46,13 +50,14 @@ export class BrowserCameraScanner extends Scanner {
       }
       throw error;
     } finally {
-      this.starting = false;
+      if (generation === this.generation) this.starting = false;
     }
   }
 
   stop(): void {
     this.generation++;
     this.running = false;
+    this.starting = false;
     if (this.stream) {
       this.stream.getTracks().forEach((track) => track.stop());
       this.stream = null;
