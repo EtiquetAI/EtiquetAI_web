@@ -6,9 +6,11 @@
  *  - a second account saw the first one's scanned codes, uploads and results.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiResponseError } from "../../src/api/errors.js";
 import { OcrWatcher } from "../../src/ocr/OcrWatcher.js";
 import { LocalStorageQRCodeStorage } from "../../src/implementations/LocalStorageQRCodeStorage.js";
 import { MetricsPanel } from "../../src/metrics/MetricsPanel.js";
+import { imagesApi } from "../../src/api/images.js";
 import { clearImageCache } from "../../src/results/ImageCache.js";
 import { ResultsTable, expandLabels } from "../../src/results/ResultsTable.js";
 import { issueField } from "../../src/results/status.js";
@@ -18,6 +20,27 @@ import { parseImageForTest } from "./parse.js";
 import { flush, imagePayload, json, mockFetch, mountApp, readPayload } from "./helpers.js";
 
 const token = () => "tok";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((accept) => {
+    resolve = accept;
+  });
+  return { promise, resolve };
+}
+
+/** No raw evidence may reach the text, the markup or any attribute of the rendered UI. */
+function expectNoRaw(container: HTMLElement, values: string[]): void {
+  for (const element of [container, ...Array.from(container.querySelectorAll<HTMLElement>("*"))]) {
+    for (const value of values) {
+      expect(element.textContent ?? "").not.toContain(value);
+      expect(element.innerHTML).not.toContain(value);
+      for (const attribute of Array.from(element.attributes)) {
+        expect(attribute.value).not.toContain(value);
+      }
+    }
+  }
+}
 
 beforeEach(() => {
   mountApp();
@@ -495,4 +518,389 @@ describe("paging the results", () => {
   async function apiOne() {
     return (await readsApi.listReads("t"))[0];
   }
+});
+
+describe("minimized evidence requests", () => {
+  it("asks ordinary requests for the minimized projection and only the detail for the full one", async () => {
+    const { calls } = mockFetch({
+      "GET /api/v1/images": () => json([imagePayload({ qr_content: "LEGACY-QR-1" })]),
+      "POST /api/v1/images": () => json(imagePayload(), 201),
+      "POST /api/v1/images/batch": () => json({ batch_id: "b-1", total: 0, accepted: [], rejected: [] }, 201),
+      "POST /api/v1/images/image-1/retry": () => json(imagePayload({ ocr_status: "queued" })),
+      "POST /api/v1/images/retry-failed": () => json({ retried: 0, failed: 0, images: [] }),
+      "GET /api/v1/reads": () => json([readPayload({ qr_raw: "LIST-QR-1", ocr_text: "LIST-OCR-1" })]),
+      "GET /api/v1/reads/read-1": () => json(readPayload({ qr_raw: "FULL-QR-1", ocr_text: "FULL-OCR-1" })),
+      "POST /api/v1/reads": () => json(readPayload({ id: "new-read", source: "camera", content: "CODE-1" })),
+      "PATCH /api/v1/reads/read-1": () => json(readPayload()),
+    });
+
+    const images = await imagesApi.listImages("t");
+    await imagesApi.listImagesByIDs(["image-1"], "t");
+    await imagesApi.uploadImage(new File(["x"], "a.jpg", { type: "image/jpeg" }), "t");
+    await imagesApi.uploadBatchZip(new File(["z"], "a.zip", { type: "application/zip" }), "t");
+    await imagesApi.retryImage("image-1", "t");
+    await imagesApi.retryFailedImages("t");
+    const page = await readsApi.listReadsPage("t", undefined, { limit: 20, offset: 0 });
+    await readsApi.listReadsForImages(["image-1"], "t");
+    const camera = await readsApi.createRead("CODE-1", "t");
+    await readsApi.updateRead("read-1", { confirm: true }, "t");
+    const evidence = await readsApi.fetchReadEvidence("read-1", "t");
+
+    for (const call of calls.filter((item) => !(item.method === "GET" && item.path === "/api/v1/reads/read-1"))) {
+      expect(call.query.get("include_evidence"), `${call.method} ${call.path}`).toBe("false");
+    }
+    const detail = calls.find((call) => call.method === "GET" && call.path === "/api/v1/reads/read-1")!;
+    expect(detail.query.get("include_evidence")).toBe("true");
+
+    expect(images[0]).not.toHaveProperty("qr_content");
+    expect(images[0].qr_detected).toBe(true);
+    expect(page.reads[0]).not.toHaveProperty("qr_raw");
+    expect(page.reads[0]).not.toHaveProperty("ocr_text");
+    expect(page.reads[0].content).toBe("");
+    expect(camera.content).toBe("");
+    expect(evidence.qr_raw).toBe("FULL-QR-1");
+    expect(evidence.ocr_text).toBe("FULL-OCR-1");
+  });
+
+  it("tolerates a minimized read that omits the overloaded content", async () => {
+    mockFetch({
+      "GET /api/v1/reads": () =>
+        json([{ id: "read-1", source: "image", created_at: "2026-11-03T12:00:00Z", destino: "CABA", codigo_postal: "1043" }]),
+    });
+
+    const page = await readsApi.listReadsPage("t", undefined, { limit: 20, offset: 0 });
+
+    expect(page.reads[0].content).toBe("");
+    expect(page.reads[0].destino).toBe("CABA");
+  });
+
+  it("still rejects a read whose content is not text", async () => {
+    mockFetch({
+      "GET /api/v1/reads": () => json([{ id: "read-1", source: "image", created_at: "2026-11-03T12:00:00Z", content: 42 }]),
+    });
+
+    await expect(readsApi.listReadsPage("t", undefined, { limit: 20, offset: 0 })).rejects.toBeInstanceOf(ApiResponseError);
+  });
+});
+
+describe("raw QR evidence", () => {
+  const payload = '{"id":"12345678901","sender_id":123456789,"hash_code":"HASH-SECRET-1","security_digit":"0"}';
+
+  function tableWith(reads: unknown[], extraRoutes: Record<string, () => Response | Promise<Response>> = {}) {
+    return mockFetch({
+      "GET /api/v1/reads": () => json(reads),
+      "GET /api/v1/images/image-1/file": () => new Response(new Blob(["img"]), { headers: { "Content-Type": "image/jpeg" } }),
+      ...extraRoutes,
+    });
+  }
+
+  it("shows a QR indicator and the storage state without the payload or a negative QR claim", async () => {
+    mockFetch({
+      "GET /api/v1/images": () =>
+        json([
+          imagePayload({ id: "with-qr", status: "processed", qr_content: payload, ocr_status: undefined }),
+          imagePayload({ id: "unknown", status: "processed", ocr_status: undefined }),
+        ]),
+    });
+    const panel = new UploadPanel({ getAccessToken: token });
+    await panel.refresh();
+
+    const list = document.getElementById("uploadedList")!;
+    expectNoRaw(list, [payload, "HASH-SECRET-1", "security_digit"]);
+    expect(list.textContent).toContain("QR detectado");
+    expect(list.textContent).toContain("Almacenada");
+    expect(list.textContent).not.toContain("Procesada");
+    expect(list.textContent).not.toMatch(/sin qr|no (contiene|tiene) qr/i);
+  });
+
+  const cameraProbes = [
+    {
+      kind: "JSON",
+      content: '{"id":"12345678901","sender_id":123456789,"hash_code":"hash-probe","security_digit":"probe-only"}',
+      probe: "probe-only",
+    },
+    { kind: "credential URL", content: "https://example.invalid/access?credential=probe-only", probe: "probe-only" },
+    { kind: "key=value", content: "credential=probe-only", probe: "probe-only" },
+    { kind: "simple code", content: "PKG-28491", probe: "PKG-28491" },
+  ];
+
+  it.each(cameraProbes)("never renders an uninterpreted camera reading in the main table ($kind)", async ({ content, probe }) => {
+    const { calls } = tableWith([
+      readPayload({
+        id: "camera-row",
+        source: "camera",
+        content,
+        image_id: undefined,
+        filename: undefined,
+        validation_status: undefined,
+        qr_raw: null,
+        ocr_text: undefined,
+        tracking: "AR123456789",
+        destino: "ROSARIO",
+      }),
+    ]);
+    const table = new ResultsTable({ getAccessToken: token });
+    await table.refresh();
+
+    const body = document.getElementById("resultsTableBody")!;
+    expect(body.innerHTML).not.toContain(probe);
+    expect(body.textContent).not.toContain(probe);
+    expect(body.textContent).toContain("Código en el detalle");
+    expect(body.textContent).toContain("AR123456789");
+    expect(body.textContent).toContain("ROSARIO");
+    expect(calls.find((call) => call.path === "/api/v1/reads")!.query.get("include_evidence")).toBe("false");
+  });
+
+  it("keeps a simple camera code inspectable only after the diagnostic evidence is opened", async () => {
+    const cameraRead = readPayload({
+      id: "camera-row",
+      source: "camera",
+      content: "PKG-28491",
+      image_id: undefined,
+      filename: undefined,
+      validation_status: undefined,
+      qr_raw: null,
+      ocr_text: undefined,
+      tracking: "AR123456789",
+    });
+    const { calls } = tableWith([cameraRead], { "GET /api/v1/reads/camera-row": () => json(cameraRead) });
+    const table = new ResultsTable({ getAccessToken: token });
+    await table.refresh();
+
+    const body = document.getElementById("resultsTableBody")!;
+    expect(body.textContent).not.toContain("PKG-28491");
+    expect(body.textContent).toContain("Código en el detalle");
+
+    document.querySelector<HTMLButtonElement>(".result-detail-button")!.click();
+    await flush();
+    const detail = document.querySelector<HTMLElement>(".result-detail")!;
+    expect(detail.textContent).toContain("Lectura de cámara");
+    expect(detail.textContent).not.toContain("PKG-28491");
+    expect(detail.textContent).toContain("AR123456789");
+
+    const section = detail.querySelector<HTMLDetailsElement>(".result-evidence")!;
+    expect(section.open).toBe(false);
+    section.open = true;
+    section.dispatchEvent(new Event("toggle"));
+    await flush();
+
+    expect(section.textContent).toContain("Código escaneado original");
+    expect(section.textContent).toContain("PKG-28491");
+    expect(body.querySelector("tr")!.textContent).not.toContain("PKG-28491");
+    const request = calls.find((call) => call.path === "/api/v1/reads/camera-row")!;
+    expect(request.query.get("include_evidence")).toBe("true");
+  });
+
+  it("fetches the original evidence only after the diagnostic section is opened", async () => {
+    const evidence = deferred<Response>();
+    const { calls } = tableWith(
+      [readPayload({ qr_raw: "LIST-RAW-1", ocr_text: "LIST-OCR-1", qr_detected: true })],
+      { "GET /api/v1/reads/read-1": () => evidence.promise },
+    );
+    const table = new ResultsTable({ getAccessToken: token });
+    await table.refresh();
+
+    document.querySelector<HTMLButtonElement>(".result-detail-button")!.click();
+    await flush();
+    const detail = document.querySelector<HTMLElement>(".result-detail")!;
+    expectNoRaw(detail, ["LIST-RAW-1", "LIST-OCR-1"]);
+    const section = detail.querySelector<HTMLDetailsElement>(".result-evidence")!;
+    expect(section.open).toBe(false);
+    expect(calls.filter((call) => call.path === "/api/v1/reads/read-1")).toHaveLength(0);
+
+    section.open = true;
+    section.dispatchEvent(new Event("toggle"));
+    await flush();
+    const request = calls.find((call) => call.path === "/api/v1/reads/read-1")!;
+    expect(request.query.get("include_evidence")).toBe("true");
+    expect(detail.textContent).toContain("Cargando evidencia original");
+
+    evidence.resolve(json(readPayload({ qr_raw: "EVIDENCE-RAW-1", ocr_text: "EVIDENCE-OCR-1" })));
+    await flush();
+
+    expect(detail.textContent).toContain("EVIDENCE-RAW-1");
+    expect(detail.textContent).toContain("EVIDENCE-OCR-1");
+    expect(document.querySelector("#resultsTableBody tr")!.textContent).not.toContain("EVIDENCE-RAW-1");
+  });
+
+  it("never mounts evidence that arrives after the table was reset", async () => {
+    const evidence = deferred<Response>();
+    tableWith([readPayload({ qr_detected: true })], { "GET /api/v1/reads/read-1": () => evidence.promise });
+    const table = new ResultsTable({ getAccessToken: token });
+    await table.refresh();
+
+    document.querySelector<HTMLButtonElement>(".result-detail-button")!.click();
+    await flush();
+    const section = document.querySelector<HTMLDetailsElement>(".result-evidence")!;
+    section.open = true;
+    section.dispatchEvent(new Event("toggle"));
+    await flush();
+
+    table.reset();
+    evidence.resolve(json(readPayload({ qr_raw: "STALE-RAW-1", ocr_text: "STALE-OCR-1" })));
+    await flush();
+
+    expectNoRaw(document.getElementById("resultsTableBody")!, ["STALE-RAW-1", "STALE-OCR-1"]);
+  });
+
+  it("does not mount evidence that arrives after the diagnostic section was closed", async () => {
+    const evidence = deferred<Response>();
+    tableWith([readPayload({ qr_detected: true })], { "GET /api/v1/reads/read-1": () => evidence.promise });
+    const table = new ResultsTable({ getAccessToken: token });
+    await table.refresh();
+
+    document.querySelector<HTMLButtonElement>(".result-detail-button")!.click();
+    await flush();
+    const section = document.querySelector<HTMLDetailsElement>(".result-evidence")!;
+    section.open = true;
+    section.dispatchEvent(new Event("toggle"));
+    await flush();
+
+    section.open = false;
+    section.dispatchEvent(new Event("toggle"));
+    evidence.resolve(json(readPayload({ qr_raw: "CLOSED-RAW-1", ocr_text: "CLOSED-OCR-1" })));
+    await flush();
+
+    expectNoRaw(document.getElementById("resultsTableBody")!, ["CLOSED-RAW-1", "CLOSED-OCR-1"]);
+  });
+
+  it("explains when this server version cannot provide the original evidence", async () => {
+    tableWith(
+      [readPayload({ qr_detected: true })],
+      { "GET /api/v1/reads/read-1": () => json({ error: "not_found" }, 404) },
+    );
+    const table = new ResultsTable({ getAccessToken: token });
+    await table.refresh();
+
+    document.querySelector<HTMLButtonElement>(".result-detail-button")!.click();
+    await flush();
+    const section = document.querySelector<HTMLDetailsElement>(".result-evidence")!;
+    section.open = true;
+    section.dispatchEvent(new Event("toggle"));
+    await flush();
+
+    expect(section.textContent).toMatch(/versión del servidor|no expone/i);
+    expect(section.textContent).not.toContain("not_found");
+  });
+});
+
+describe("safe spreadsheet exports", () => {
+  async function captureWorkbook(reads: unknown[]): Promise<string> {
+    const captured: Blob[] = [];
+    vi.stubGlobal(
+      "URL",
+      Object.assign(URL, {
+        createObjectURL: vi.fn((blob: Blob) => {
+          captured.push(blob);
+          return "blob:xlsx";
+        }),
+        revokeObjectURL: vi.fn(),
+      }),
+    );
+    mockFetch({ "GET /api/v1/reads": () => json(reads) });
+    const table = new ResultsTable({ getAccessToken: token });
+    await table.refresh();
+    (document.getElementById("exportXlsxButton") as HTMLButtonElement).click();
+    await flush();
+    await flush();
+    expect(captured).toHaveLength(1);
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(captured[0]);
+    });
+  }
+
+  it("exports effective fields and never inherits the main label's evidence into extras", async () => {
+    const mainRaw = '{"hash_code":"MAIN-HASH","security_digit":"0"}';
+    const sheet = readPayload({
+      content: mainRaw,
+      qr_raw: mainRaw,
+      qr_tracking: "MAIN-QR-TRACK",
+      qr_codigo_postal: "9999",
+      ocr_text: "MAIN-OCR",
+      engine: "MAIN-ENGINE",
+      confidence: { destinatario: 0.9 },
+      corrections: { destinatario: { original: "MARIA GOMES", corrected: "MARIA GOMEZ" } },
+      destinatario: "MARIA GOMEZ",
+      label_count: 2,
+      extra_labels: [
+        {
+          destinatario: "EXTRA PERSON",
+          tracking: "EXTRA-TRACK",
+          qr_tracking: "EXTRA-QR-TRACK",
+          qr_codigo_postal: "2000",
+          validation_status: "OK",
+          issues: [],
+        },
+      ],
+    });
+    mockFetch({ "GET /api/v1/reads": () => json([sheet]) });
+    const [row] = await readsApi.listReads("t");
+    const expanded = expandLabels([row]);
+
+    expect(expanded[0].destinatario).toBe("MARIA GOMEZ");
+    expect(expanded[1]).toMatchObject({
+      destinatario: "EXTRA PERSON",
+      tracking: "EXTRA-TRACK",
+      qr_tracking: "EXTRA-QR-TRACK",
+      qr_codigo_postal: "2000",
+    });
+    expect(expanded[1].qr_raw).toBeUndefined();
+    expect(expanded[1].ocr_text).toBeUndefined();
+    expect(expanded[1].engine).toBeUndefined();
+    expect(expanded[1].confidence).toBeUndefined();
+    expect(expanded[1].content).toBe("");
+
+    clearImageCache();
+    const workbook = await captureWorkbook([sheet]);
+    for (const secret of [mainRaw, "MAIN-HASH", "security_digit", "MAIN-OCR", "MAIN-ENGINE", "MAIN-QR-TRACK", "9999"]) {
+      expect(workbook).not.toContain(secret);
+    }
+    for (const safe of ["MARIA GOMEZ", "EXTRA PERSON", "EXTRA-TRACK"]) {
+      expect(workbook).toContain(safe);
+    }
+  });
+
+  it("keeps hostile spreadsheet text as inline strings, never formulas", async () => {
+    const workbook = await captureWorkbook([
+      readPayload({ destinatario: '=HYPERLINK("http://example.test")', direccion: "<script>alert(1)</script>" }),
+    ]);
+
+    expect(workbook).toContain('t="inlineStr"');
+    expect(workbook).toContain("=HYPERLINK");
+    expect(workbook).toContain("&lt;script&gt;");
+    expect(workbook).not.toContain("<script>");
+    expect(workbook).not.toContain("<f>");
+  });
+});
+
+describe("extra label QR provenance", () => {
+  it("shows each extra label's own interpreted QR fields without inheriting the main ones", async () => {
+    mockFetch({
+      "GET /api/v1/reads": () =>
+        json([
+          readPayload({
+            label_count: 2,
+            qr_tracking: "MAIN-QR-TRACK",
+            qr_codigo_postal: "1000",
+            extra_labels: [
+              { destinatario: "EXTRA PERSON", qr_tracking: "EXTRA-QR-TRACK", qr_codigo_postal: "2000", issues: [] },
+            ],
+          }),
+        ]),
+      "GET /api/v1/images/image-1/file": () => new Response(new Blob(["img"]), { headers: { "Content-Type": "image/jpeg" } }),
+    });
+    const table = new ResultsTable({ getAccessToken: token });
+    await table.refresh();
+    document.querySelector<HTMLButtonElement>(".result-detail-button")!.click();
+    await flush();
+
+    const items = [...document.querySelectorAll(".label-list-item")];
+    expect(items).toHaveLength(2);
+    expect(items[1].textContent).toContain("EXTRA-QR-TRACK");
+    expect(items[1].textContent).toContain("2000");
+    expect(items[1].textContent).not.toContain("MAIN-QR-TRACK");
+  });
 });

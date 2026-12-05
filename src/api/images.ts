@@ -10,7 +10,8 @@ export interface UploadedImage {
   mime_type: string;
   size_bytes: number;
   status: ImageStatus;
-  qr_content?: string;
+  /** A QR was decoded during the upload. Absent or false does not mean the image has none. */
+  qr_detected?: boolean;
   error_message?: string;
   created_at: string;
   /** Where the image is in the OCR pipeline. Absent when talking to an older API. */
@@ -42,6 +43,7 @@ export interface RetryReport {
 }
 
 const MAX_IDS_PER_REQUEST = 100;
+const MINIMIZED_EVIDENCE = "include_evidence=false";
 
 const ACCEPTED_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const ZIP_TYPES = ["application/zip", "application/x-zip-compressed", "application/x-zip"];
@@ -74,8 +76,10 @@ function parseImage(payload: unknown): UploadedImage {
     created_at: payload.created_at,
   };
 
-  if (isNonEmptyString(payload.qr_content)) {
-    image.qr_content = payload.qr_content;
+  if (payload.qr_detected === true || isNonEmptyString(payload.qr_content)) {
+    image.qr_detected = true;
+  } else if (payload.qr_detected === false) {
+    image.qr_detected = false;
   }
   if (isNonEmptyString(payload.error_message)) {
     image.error_message = payload.error_message;
@@ -142,7 +146,7 @@ export async function uploadImage(file: File, accessToken: string, batchId?: str
     form.append("batch_id", batchId);
   }
 
-  const response = await authorizedRequest("/api/v1/images", accessToken, {
+  const response = await authorizedRequest(`/api/v1/images?${MINIMIZED_EVIDENCE}`, accessToken, {
     method: "POST",
     body: form,
   });
@@ -151,7 +155,7 @@ export async function uploadImage(file: File, accessToken: string, batchId?: str
 }
 
 export async function listImages(accessToken: string): Promise<UploadedImage[]> {
-  const response = await authorizedRequest("/api/v1/images", accessToken, { method: "GET" });
+  const response = await authorizedRequest(`/api/v1/images?${MINIMIZED_EVIDENCE}`, accessToken, { method: "GET" });
   const payload: unknown = await readJson(response);
 
   if (!Array.isArray(payload)) {
@@ -165,7 +169,7 @@ export async function listImagesByIDs(imageIDs: string[], accessToken: string): 
   if (imageIDs.length === 0 || imageIDs.length > MAX_IDS_PER_REQUEST) return [];
 
   const wanted = new Set(imageIDs);
-  const query = new URLSearchParams({ ids: imageIDs.join(",") });
+  const query = new URLSearchParams({ ids: imageIDs.join(","), include_evidence: "false" });
   const response = await authorizedRequest(`/api/v1/images?${query.toString()}`, accessToken, { method: "GET" });
   const payload: unknown = await readJson(response);
 
@@ -189,7 +193,7 @@ export async function uploadBatchZip(file: File, accessToken: string): Promise<B
   const form = new FormData();
   form.append("file", file);
 
-  const response = await authorizedRequest("/api/v1/images/batch", accessToken, { method: "POST", body: form });
+  const response = await authorizedRequest(`/api/v1/images/batch?${MINIMIZED_EVIDENCE}`, accessToken, { method: "POST", body: form });
   const payload: unknown = await readJson(response);
   if (!isRecord(payload) || !isNonEmptyString(payload.batch_id) || !Array.isArray(payload.accepted)) {
     throw new ApiResponseError();
@@ -203,12 +207,12 @@ export async function uploadBatchZip(file: File, accessToken: string): Promise<B
 }
 
 export async function retryImage(id: string, accessToken: string): Promise<UploadedImage> {
-  const response = await authorizedRequest(`/api/v1/images/${encodeURIComponent(id)}/retry`, accessToken, { method: "POST" });
+  const response = await authorizedRequest(`/api/v1/images/${encodeURIComponent(id)}/retry?${MINIMIZED_EVIDENCE}`, accessToken, { method: "POST" });
   return parseImage(await readJson(response));
 }
 
 export async function retryFailedImages(accessToken: string): Promise<RetryReport> {
-  const response = await authorizedRequest("/api/v1/images/retry-failed", accessToken, { method: "POST" });
+  const response = await authorizedRequest(`/api/v1/images/retry-failed?${MINIMIZED_EVIDENCE}`, accessToken, { method: "POST" });
   const payload: unknown = await readJson(response);
   if (!isRecord(payload) || !Array.isArray(payload.images)) {
     throw new ApiResponseError();

@@ -35,11 +35,13 @@ After login the app renders a single workspace with a three-tab navigation bar. 
 | --- | --- | --- |
 | Escanear QR | `#appPage` scanner | Camera preview, live detection, and the recent scans list. Starting a scan stops whatever else was running. |
 | Ingresar imagen | upload panel | Drag-and-drop or file picker with an inline preview. Uploads via `POST /api/v1/images`, then follows each image through the OCR and shows where it is (see *OCR progress* below). |
-| Resultados | results table | Reads `GET /api/v1/reads` and renders `#`, `Fecha`, `Estado`, `Destino`, `Código postal`, `Destinatario`, `Dirección`, `Tracking`, `Contenido`, `Origen`, and `Archivo`. A `Detalle` button opens the reasons, confidence, QR and raw OCR text of a reading. |
+| Resultados | results table | Reads `GET /api/v1/reads?include_evidence=false` and renders `#`, `Fecha`, `Estado`, `Destino`, `Código postal`, `Destinatario`, `Dirección`, `Tracking`, `Lectura de cámara`, `Origen`, and `Archivo`. `Lectura de cámara` only shows a neutral indicator: raw camera content, image OCR and summaries stay out of the table. A `Detalle` button separates effective logistics, interpreted QR fields, camera readings and a collapsed diagnostic section. |
 
 The results table is not persisted in the browser. Every row comes from the `label_reads` table through the API, scoped to the logged-in user, so reloads and other devices see the same data. The origin column shows `Cámara` or `Imagen` depending on how the value was captured, and a failed refresh leaves the current rows in place while showing an error status.
 
-`Descargar Excel` builds the `.xlsx` file in the browser with no third-party spreadsheet dependency and triggers a download. It carries the same columns as the table plus the reasons (`Motivos`) and the decoded QR. `Actualizar` re-fetches the current page.
+The upload list shows a discrete `QR detectado` marker when the API says a code was decoded, never the payload. A missing marker is not a claim that the image has no QR, and the storage state is `Almacenada`: it describes the stored image, not an OCR verdict. OCR and validation are reported separately.
+
+`Descargar Excel` builds the `.xlsx` file in the browser with no third-party spreadsheet dependency and triggers a download. It carries one row per label with the effective logistics and the reasons (`Motivos`). Ordinary exports never include raw QR payloads, OCR text, `content` or another label's evidence. Every value is written as an inline string, so spreadsheet formula injection stays inert. `Actualizar` re-fetches the current page.
 
 ### OCR progress
 
@@ -54,7 +56,7 @@ An upload only says the image was stored. What happens next is reported by the A
 | `disabled` | OCR desactivado | The backend runs without a queue. |
 | `unknown` or absent | nothing | Images stored before this was tracked, or an API that predates it. |
 
-`OcrWatcher` (`src/ocr/OcrWatcher.ts`) polls `GET /api/v1/images?ids=…` and `GET /api/v1/reads?image_ids=…` every 2.5 s until every image of the batch has finished, giving up after 15–120 s depending on the batch size. It stops following an image the moment its state is final, so a failure no longer waits for a timeout. Images still `queued` when the page loads are followed again. Images are fetched before reads on purpose: the backend stores a result's fields before it marks the image done, so the reads fetched afterwards are never older than the state that finished the image. Against an API without `ocr_status` it falls back to the previous rule (finished once a read with label data appears).
+`OcrWatcher` (`src/ocr/OcrWatcher.ts`) polls `GET /api/v1/images?ids=…&include_evidence=false` and `GET /api/v1/reads?image_ids=…&include_evidence=false` every 2.5 s until every image of the batch has finished, giving up after 5 minutes without progress (with a 1-hour hard cap). It stops following an image the moment its state is final, so a failure no longer waits for a timeout. Images still `queued` when the page loads are followed again. Images are fetched before reads on purpose: the backend stores a result's fields before it marks the image done, so the reads fetched afterwards are never older than the state that finished the image. Against an API without `ocr_status` it falls back to the previous rule (finished once a read with label data appears).
 
 ### Verdict of a reading
 
@@ -67,9 +69,9 @@ Each row of the results table carries the vision service's verdict, shown by `sr
 | `REJECTED` | Rechazada | No shipping label could be read in the image. |
 | absent | — | Camera scans, which no OCR has judged. |
 
-`Detalle` explains the verdict. Issue codes are translated in `src/results/status.ts` (`describeIssue`); a code the frontend does not know yet is shown as it arrives, so a new backend code never hides information. Confidence is graded high (≥ 80 %), medium (≥ 50 %) or low.
+`Detalle` explains the verdict and separates effective logistics, interpreted QR fields (`qr_tracking` and `qr_codigo_postal`, per label when the API sends them), camera readings and a collapsed `Evidencia original (diagnóstico)` section. That section is neither mounted nor requested until the operator opens it; opening it requests `GET /api/v1/reads/{id}?include_evidence=true`, which also returns the original camera scan for deliberate inspection. Raw payloads, OCR text and camera content never appear in the upload list, the table, hidden attributes or ordinary exports. Issue codes are translated in `src/results/status.ts` (`describeIssue`); a code the frontend does not know yet is shown as reason not recognized, so a new backend code never hides information. Confidence is graded high (≥ 80 %), medium (≥ 50 %) or low.
 
-Every field added with version 1 of the API contract is optional in `src/api/reads.ts` and `src/api/images.ts`, so the frontend keeps working against a backend that has not been updated.
+Every field added with version 1 of the API contract is optional in `src/api/reads.ts` and `src/api/images.ts`, so the frontend keeps working against a backend that has not been updated. Ordinary image and read requests send `include_evidence=false`; the diagnostic detail alone asks for `include_evidence=true`. A `qr_detected` boolean means a QR was decoded: absent or false is not a "no QR" statement. An older API ignores the query and omits the boolean, so the web still discards `qr_content`, `qr_raw`, `ocr_text` and camera `content` from ordinary responses and infers only the positive indicator from legacy fields; the explicit detail keeps the camera scan when the server exposes that route. If the server does not expose the read detail with evidence, that section says the evidence is unavailable for that server version; data minimization remains in effect.
 
 The scanner panel also keeps the optional reporting adapter: when `Enviar cada lectura` is enabled under `Configurar envío`, each detected code is additionally posted to the `Backend URL` entered there through the browser `fetch` API. This is independent of the results table, which always reads from `GET /api/v1/reads`.
 
@@ -98,15 +100,16 @@ On Linux CI, use `npx playwright install --with-deps chromium` when system brows
 dependencies are not already installed. For interactive debugging use
 `npm run test:e2e:ui`. View the last HTML report with `npm run test:e2e:report`.
 
-The same 36 application scenarios run in desktop Chrome and mobile Chromium emulation:
+The same 50 application scenarios run in desktop Chrome and mobile Chromium emulation:
 registration/login errors and success, session restore/refresh/logout, navigation,
 image preview/upload, file validation, delayed OCR result polling, OCR progress
 (queued, done, failed, not queued, rejected, resumed after a reload), the verdict
-badge and expandable detail of a reading, result refresh failures, Excel downloads
-(including verdict and reasons), and single/bulk deletion (including
-cancellation/errors). `tests/e2e/vision-vocabulary.spec.ts` covers the pure
-vocabulary (status parsing, issue messages, confidence grading, snapshot merging)
-without opening a page.
+badge and expandable detail of a reading, an anonymized unknown JSON payload kept
+out of every visible surface until the diagnostic evidence is opened, result refresh
+failures, Excel downloads (including verdict and reasons, without raw QR or OCR
+evidence), and single/bulk deletion (including cancellation/errors).
+`tests/e2e/vision-vocabulary.spec.ts` covers the pure vocabulary (status parsing,
+issue messages, confidence grading, snapshot merging) without opening a page.
 Two additional negative guard scenarios deliberately trigger fixture failures:
 Playwright marks them as expected failures and rejects an unexpected pass.
 
