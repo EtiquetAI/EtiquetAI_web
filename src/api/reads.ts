@@ -1,3 +1,4 @@
+import { ApiResponseError, readJson } from "./errors.js";
 import { authorizedRequest, isNonEmptyString, isRecord } from "./http.js";
 import {
   parseConfidence,
@@ -92,7 +93,7 @@ function parseRead(payload: unknown): LabelRead {
     !isReadSource(payload.source) ||
     !isNonEmptyString(payload.created_at)
   ) {
-    throw new Error("La API devolvió una respuesta inválida.");
+    throw new ApiResponseError();
   }
 
   const read: LabelRead = {
@@ -192,10 +193,10 @@ export function isFilterActive(filter: ReadFilter | undefined): boolean {
 export async function listReads(accessToken: string, filter?: ReadFilter): Promise<LabelRead[]> {
   const query = filterQuery(filter);
   const response = await authorizedRequest(`/api/v1/reads${query ? `?${query}` : ""}`, accessToken, { method: "GET" });
-  const payload: unknown = await response.json();
+  const payload: unknown = await readJson(response);
 
   if (!Array.isArray(payload)) {
-    throw new Error("La API devolvió una respuesta inválida.");
+    throw new ApiResponseError();
   }
   return payload.map(parseRead);
 }
@@ -219,9 +220,9 @@ export async function listReadsPage(
   params.set("limit", String(page.limit));
   params.set("offset", String(page.offset));
   const response = await authorizedRequest(`/api/v1/reads?${params.toString()}`, accessToken, { method: "GET" });
-  const payload: unknown = await response.json();
+  const payload: unknown = await readJson(response);
   if (!Array.isArray(payload)) {
-    throw new Error("La API devolvió una respuesta inválida.");
+    throw new ApiResponseError();
   }
   const reads = payload.map(parseRead);
   const header = Number(response.headers.get("X-Total-Count"));
@@ -244,9 +245,9 @@ export async function listReadsForImages(imageIDs: string[], accessToken: string
   if (imageIDs.length === 0 || imageIDs.length > 100) return [];
   const query = new URLSearchParams({ image_ids: imageIDs.join(",") });
   const response = await authorizedRequest(`/api/v1/reads?${query.toString()}`, accessToken, { method: "GET" });
-  const payload: unknown = await response.json();
+  const payload: unknown = await readJson(response);
   if (!Array.isArray(payload)) {
-    throw new Error("La API devolvió una respuesta inválida.");
+    throw new ApiResponseError();
   }
   return payload.map(parseRead);
 }
@@ -258,7 +259,7 @@ export async function createRead(content: string, accessToken: string): Promise<
     body: JSON.stringify({ content }),
   });
 
-  return parseRead(await response.json());
+  return parseRead(await readJson(response));
 }
 
 /** A person corrects fields and/or confirms the read. An empty string clears a field. */
@@ -268,7 +269,7 @@ export async function updateRead(id: string, changes: ReadChanges, accessToken: 
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(changes),
   });
-  return parseRead(await response.json());
+  return parseRead(await readJson(response));
 }
 
 export interface ExportedFile {

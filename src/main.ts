@@ -1,14 +1,10 @@
-import {
-  ApiConfigurationError,
-  ApiHttpError,
-  ApiNetworkError,
-  authApi,
-  type User,
-} from "./api/auth.js";
+import { authApi, type User } from "./api/auth.js";
+import { SessionExpiredError, classifyError, errorMessage } from "./api/errors.js";
 import { BrowserCameraScanner } from "./implementations/BrowserCameraScanner.js";
 import { LocalStorageQRCodeStorage } from "./implementations/LocalStorageQRCodeStorage.js";
 import { App } from "./App.js";
-import { clearSession, getAccessToken, saveSession } from "./auth/session.js";
+import { clearSession, getAccessToken, getSessionSnapshot, saveSession } from "./auth/session.js";
+import { onSessionExpired } from "./auth/recovery.js";
 import { restoreUserSession } from "./auth/restore.js";
 import { UploadPanel } from "./upload/UploadPanel.js";
 import { ResultsTable } from "./results/ResultsTable.js";
@@ -78,6 +74,9 @@ let currentUser: User | null = null;
 /** Whose data the panels currently hold, so a different account starts from a clean slate. */
 let shownUserId: string | null = null;
 let currentView: ApplicationView = AUTH_VIEW_LANDING;
+let restoringSession = true;
+let loginAttempt = 0;
+let logoutFlight: Promise<void> | null = null;
 
 window.addEventListener("DOMContentLoaded", () => {
   const elements = getPageElements();
@@ -106,6 +105,10 @@ window.addEventListener("DOMContentLoaded", () => {
 
   elements.logoutButton.addEventListener("click", () => {
     void handleLogout(elements);
+  });
+
+  onSessionExpired(() => {
+    handleSessionExpired(elements);
   });
 
   void restoreSession(elements);
@@ -202,25 +205,50 @@ async function handleLogin(event: SubmitEvent, elements: PageElements): Promise<
     return;
   }
 
+  const attempt = ++loginAttempt;
   setAuthControlsDisabled(elements, true);
   setButtonLoading(elements.loginButton, true);
 
   try {
-    const tokens = await authApi.login(email, password);
-    saveSession(tokens);
+    await waitForPendingLogout();
+    if (attempt !== loginAttempt) {
+      return;
+    }
 
-    const user = await authApi.getCurrentUser(tokens.access_token);
+    const tokens = await authApi.login(email, password);
+    if (attempt !== loginAttempt) {
+      return;
+    }
+
+    const sessionId = saveSession(tokens, { replace: true });
+    let user: User;
+    try {
+      user = await authApi.getCurrentUser(tokens.access_token);
+    } catch (error) {
+      clearSession(sessionId);
+      throw error;
+    }
+
+    if (attempt !== loginAttempt || getSessionSnapshot()?.id !== sessionId) {
+      clearSession(sessionId);
+      return;
+    }
+
     elements.loginForm.reset();
     resetPasswordVisibility(elements);
     showAuthenticatedApp(user, elements);
   } catch (error) {
-    clearSession();
+    if (attempt !== loginAttempt) {
+      return;
+    }
     elements.passwordInput.value = "";
     resetPasswordVisibility(elements);
     showLoginError(elements, getLoginErrorMessage(error));
   } finally {
-    setButtonLoading(elements.loginButton, false);
-    setAuthControlsDisabled(elements, false);
+    if (attempt === loginAttempt) {
+      setButtonLoading(elements.loginButton, false);
+      setAuthControlsDisabled(elements, false);
+    }
   }
 }
 
@@ -275,16 +303,25 @@ async function handleRegister(event: SubmitEvent, elements: PageElements): Promi
 }
 
 async function restoreSession(elements: PageElements): Promise<void> {
+  const attempt = loginAttempt;
   try {
     const user = await restoreUserSession();
+    if (attempt !== loginAttempt) {
+      return;
+    }
     if (user) {
       showAuthenticatedApp(user, elements);
     } else {
       showLanding(elements, false);
     }
-  } catch {
-    showLanding(elements, false);
+  } catch (error) {
+    if (attempt !== loginAttempt) {
+      return;
+    }
+    // Transient failures keep the tokens: say what happened and let the person retry.
+    showLogin(elements, errorMessage(error));
   } finally {
+    restoringSession = false;
     setAuthControlsDisabled(elements, false);
     elements.sessionGate.hidden = true;
     document.body.dataset.sessionState = "ready";
@@ -292,27 +329,65 @@ async function restoreSession(elements: PageElements): Promise<void> {
 }
 
 async function handleLogout(elements: PageElements): Promise<void> {
-  const accessToken = getAccessToken();
+  const snapshot = getSessionSnapshot();
+  const accessToken = snapshot?.accessToken ?? getAccessToken();
+  loginAttempt += 1;
   elements.logoutButton.disabled = true;
 
-  try {
-    if (accessToken) {
-      await authApi.logout(accessToken);
-    }
-  } catch {
-    // Local session cleanup must not depend on the logout request succeeding.
-  } finally {
-    clearSession();
-    resetAccountState();
-    shownUserId = null;
-    appInstance?.stop();
-    showLanding(elements);
-    elements.loginForm.reset();
-    elements.registerForm.reset();
-    resetPasswordVisibility(elements);
-    elements.logoutButton.disabled = false;
-    setAuthControlsDisabled(elements, false);
+  // Everything visible and every local request ends before the remote logout is attempted.
+  clearSession(snapshot?.id);
+  resetAccountState();
+  shownUserId = null;
+  currentUser = null;
+  appInstance?.stop();
+  elements.loginForm.reset();
+  elements.registerForm.reset();
+  resetPasswordVisibility(elements);
+  elements.logoutButton.disabled = false;
+  setAuthControlsDisabled(elements, false);
+  showLanding(elements);
+
+  if (!accessToken) {
+    return;
   }
+
+  // A new login waits for this flight: a logout that arrives late must not revoke its refresh token.
+  const flight = authApi.logout(accessToken).then(
+    () => undefined,
+    () => undefined,
+  );
+  logoutFlight = flight;
+  try {
+    await flight;
+  } finally {
+    if (logoutFlight === flight) {
+      logoutFlight = null;
+    }
+  }
+}
+
+async function waitForPendingLogout(): Promise<void> {
+  const flight = logoutFlight;
+  if (flight) {
+    await flight;
+  }
+}
+
+function handleSessionExpired(elements: PageElements): void {
+  if (restoringSession || currentView !== AUTH_VIEW_AUTHENTICATED) {
+    return;
+  }
+
+  resetAccountState();
+  shownUserId = null;
+  currentUser = null;
+  appInstance?.stop();
+  elements.logoutButton.disabled = false;
+  elements.loginForm.reset();
+  elements.registerForm.reset();
+  resetPasswordVisibility(elements);
+  setAuthControlsDisabled(elements, false);
+  showLogin(elements, errorMessage(new SessionExpiredError()));
 }
 
 /** Empties every panel that holds data of the account that was signed in. */
@@ -350,9 +425,11 @@ function showAuthenticatedApp(user: User, elements: PageElements): void {
 
     appInstance = new App(scanner, storage, async (code) => {
       const accessToken = getAccessToken();
-      if (accessToken) {
-        await readsApi.createRead(code, accessToken);
+      if (!accessToken) {
+        handleSessionExpired(elements);
+        throw new SessionExpiredError();
       }
+      await readsApi.createRead(code, accessToken);
       void resultsTable?.refresh();
     });
 
@@ -686,46 +763,36 @@ function readFormValue(value: FormDataEntryValue | null): string {
   return typeof value === "string" ? value : "";
 }
 
-function isUnauthorized(error: unknown): boolean {
-  return error instanceof ApiHttpError && error.status === 401;
-}
-
 function getLoginErrorMessage(error: unknown): string {
-  if (error instanceof ApiHttpError && (error.status === 401 || error.code === "invalid_credentials")) {
-    return "Email o contraseña incorrectos.";
+  switch (classifyError(error).kind) {
+    case "authentication":
+      return "Email o contraseña incorrectos.";
+    case "network":
+      return "No se pudo conectar con el servidor. Intentá nuevamente en unos segundos.";
+    case "configuration":
+      return "No se pudo iniciar sesión. Verificá la configuración del servidor.";
+    case "server":
+    case "timeout":
+      return "No se pudo iniciar sesión. El servicio no está disponible. Intentá nuevamente.";
+    default:
+      return "No se pudo iniciar sesión. Intentá nuevamente.";
   }
-
-  if (error instanceof ApiNetworkError) {
-    return "No se pudo conectar con el servidor. Intentá nuevamente en unos segundos.";
-  }
-
-  if (error instanceof ApiConfigurationError) {
-    return "No se pudo iniciar sesión. Verificá la configuración del servidor.";
-  }
-
-  return "No se pudo iniciar sesión. Intentá nuevamente.";
 }
 
 function getRegisterErrorMessage(error: unknown): string {
-  if (error instanceof ApiHttpError && (error.status === 409 || error.code === "email_already_registered")) {
-    return "Ya existe una cuenta con ese email.";
+  switch (classifyError(error).kind) {
+    case "conflict":
+      return "Ya existe una cuenta con ese email.";
+    case "validation":
+      return "Revisá los datos ingresados.";
+    case "network":
+      return "No se pudo conectar con el servidor. Intentá nuevamente en unos segundos.";
+    case "configuration":
+      return "No pudimos crear la cuenta. Verificá la configuración del servidor.";
+    case "server":
+    case "timeout":
+      return "No pudimos crear la cuenta. Intentá nuevamente.";
+    default:
+      return "No pudimos crear la cuenta. Intentá nuevamente.";
   }
-
-  if (error instanceof ApiHttpError && (error.status === 400 || error.code === "invalid_request")) {
-    return "Revisá los datos ingresados.";
-  }
-
-  if (error instanceof ApiNetworkError) {
-    return "No se pudo conectar con el servidor. Intentá nuevamente en unos segundos.";
-  }
-
-  if (error instanceof ApiConfigurationError) {
-    return "No pudimos crear la cuenta. Verificá la configuración del servidor.";
-  }
-
-  if (error instanceof ApiHttpError && error.status >= 500) {
-    return "No pudimos crear la cuenta. Intentá nuevamente.";
-  }
-
-  return "No pudimos crear la cuenta. Intentá nuevamente.";
 }

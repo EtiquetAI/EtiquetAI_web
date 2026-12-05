@@ -1,3 +1,4 @@
+import { classifyError, errorMessage, isSilentError } from "../api/errors.js";
 import { imagesApi, type UploadedImage } from "../api/images.js";
 import { readsApi, type LabelRead } from "../api/reads.js";
 import { isOcrSettled } from "../api/vision.js";
@@ -39,6 +40,10 @@ export class OcrWatcher {
   private readonly getAccessToken: () => string | null;
   private readonly handlers: OcrWatcherHandlers;
   private generation = 0;
+  private sleepTimer: number | undefined;
+  private sleepResolve: (() => void) | undefined;
+  /** The last error announced, so repeated polls of the same failure do not pile up. */
+  private lastError: string | null = null;
 
   constructor(options: OcrWatcherOptions) {
     this.getAccessToken = options.getAccessToken;
@@ -48,13 +53,17 @@ export class OcrWatcher {
   /** Stops whatever is being followed, for example when the results are cleared. */
   cancel(): void {
     this.generation++;
+    this.wake();
   }
 
   async watch(imageIDs: string[]): Promise<void> {
     const pending = new Set(imageIDs);
     if (pending.size === 0) return;
 
+    // A new watch replaces the previous one: even a poll already on its way is no longer wanted.
+    this.wake();
     const generation = ++this.generation;
+    this.lastError = null;
     const startedAt = Date.now();
     let lastProgressAt = startedAt;
 
@@ -62,47 +71,63 @@ export class OcrWatcher {
       const now = Date.now();
       if (now - lastProgressAt > INACTIVITY_LIMIT_MS || now - startedAt > MAX_WAIT_MS) break;
 
-      const token = this.getAccessToken();
+      let token: string | null;
+      try {
+        token = this.getAccessToken();
+      } catch {
+        return;
+      }
       if (!token) return;
 
       const before = pending.size;
       const ids = Array.from(pending);
       for (let start = 0; start < ids.length; start += BATCH_SIZE) {
-        await this.poll(ids.slice(start, start + BATCH_SIZE), token, pending);
+        if (!(await this.poll(ids.slice(start, start + BATCH_SIZE), token, pending, generation))) return;
         if (generation !== this.generation) return;
       }
       if (pending.size === 0) return;
       if (pending.size < before) lastProgressAt = Date.now();
 
       const quiet = Date.now() - lastProgressAt > SLOW_POLL_AFTER_MS;
-      await new Promise<void>((resolve) => window.setTimeout(resolve, quiet ? SLOW_POLL_INTERVAL_MS : POLL_INTERVAL_MS));
+      await this.sleep(quiet ? SLOW_POLL_INTERVAL_MS : POLL_INTERVAL_MS);
     }
 
     if (generation !== this.generation) return;
-    this.handlers.onTimeout(pending.size);
+    this.dispatch(() => this.handlers.onTimeout(pending.size));
   }
 
   /**
    * Images are fetched before reads on purpose: the backend stores a result's
    * fields before it marks the image done, so reads fetched afterwards can never
    * be older than the state that just settled the image.
+   *
+   * Returns false when the watch cannot continue, for example because the session is gone.
    */
-  private async poll(ids: string[], token: string, pending: Set<string>): Promise<void> {
+  private async poll(ids: string[], token: string, pending: Set<string>, generation: number): Promise<boolean> {
     let images: UploadedImage[] = [];
+    let failed = false;
     try {
       images = await imagesApi.listImagesByIDs(ids, token);
-      this.handlers.onImages(images);
+      if (generation !== this.generation) return false;
+      this.dispatch(() => this.handlers.onImages(images));
     } catch (error) {
-      this.handlers.onError(errorMessage(error, "No se pudo consultar el estado de las imágenes."));
+      if (generation !== this.generation || this.endsSession(error)) return false;
+      failed = true;
+      this.reportError(errorMessage(error, "No se pudo consultar el estado de las imágenes."));
     }
 
     let reads: LabelRead[] = [];
     try {
       reads = await readsApi.listReadsForImages(ids, token);
-      this.handlers.onReads(reads);
+      if (generation !== this.generation) return false;
+      this.dispatch(() => this.handlers.onReads(reads));
     } catch (error) {
-      this.handlers.onError(errorMessage(error, "No se pudo actualizar el lote OCR."));
+      if (generation !== this.generation || this.endsSession(error)) return false;
+      failed = true;
+      this.reportError(errorMessage(error, "No se pudo actualizar el lote OCR."));
     }
+
+    if (!failed) this.lastError = null;
 
     const imagesByID = new Map(images.map((image) => [image.id, image]));
     const readImageIDs = new Set(reads.filter(hasLabelFields).map((read) => read.image_id));
@@ -112,13 +137,50 @@ export class OcrWatcher {
       const finished = status !== undefined ? isOcrSettled(status) : readImageIDs.has(id);
       if (finished) pending.delete(id);
     }
+    return true;
+  }
+
+  private reportError(message: string): void {
+    if (message === this.lastError) return;
+    this.lastError = message;
+    this.dispatch(() => this.handlers.onError(message));
+  }
+
+  private endsSession(error: unknown): boolean {
+    return isSilentError(error) || classifyError(error).kind === "authentication";
+  }
+
+  /** A UI callback failure must not reject the watch or leave it half asleep. */
+  private dispatch(action: () => void): void {
+    try {
+      action();
+    } catch {
+      // Polling continues; the next poll reports fresh state through the same handlers.
+    }
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      this.sleepResolve = resolve;
+      this.sleepTimer = window.setTimeout(() => {
+        this.sleepTimer = undefined;
+        this.sleepResolve = undefined;
+        resolve();
+      }, ms);
+    });
+  }
+
+  private wake(): void {
+    if (this.sleepTimer !== undefined) {
+      window.clearTimeout(this.sleepTimer);
+      this.sleepTimer = undefined;
+    }
+    const resolve = this.sleepResolve;
+    this.sleepResolve = undefined;
+    resolve?.();
   }
 }
 
 export function hasLabelFields(read: LabelRead): boolean {
   return Boolean(read.destino || read.codigo_postal || read.destinatario || read.tracking || read.direccion);
-}
-
-function errorMessage(error: unknown, fallback: string): string {
-  return error instanceof Error ? error.message : fallback;
 }

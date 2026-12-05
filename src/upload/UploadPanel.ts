@@ -1,5 +1,5 @@
-import { imagesApi, type BatchUploadResult, type UploadedImage } from "../api/images.js";
-import { ApiHttpError } from "../api/auth.js";
+import { classifyError, errorMessage, isSilentError } from "../api/errors.js";
+import { imagesApi, type BatchUploadResult, type ImageStatus, type UploadedImage } from "../api/images.js";
 import { describeRejection } from "../results/status.js";
 import { describeOcrState, isWaitingForOcr, mergeImage } from "./ocrState.js";
 
@@ -9,6 +9,12 @@ export interface UploadBatchOption {
 }
 
 const batchDate = new Intl.DateTimeFormat("es-AR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+const IMAGE_STATUS_LABELS: Record<ImageStatus, string> = {
+  pending: "Pendiente",
+  processed: "Procesada",
+  failed: "Fallida",
+};
+const IMAGE_ERROR_FALLBACK = "No se pudo procesar esta imagen.";
 
 function newBatchId(): string {
   return typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : "";
@@ -126,24 +132,27 @@ export class UploadPanel {
    * Reloads the saved images. With `followPending`, images still waiting for the
    * OCR (for example from an earlier session) are handed to `onPendingImages`.
    */
-  async refresh(options: { followPending?: boolean } = {}): Promise<void> {
+  async refresh(options: { followPending?: boolean } = {}): Promise<"ok" | "failed" | "silent"> {
     const token = this.getAccessToken();
-    if (!token) return;
+    if (!token) return "silent";
     const generation = this.generation;
 
     try {
       const images = await imagesApi.listImages(token);
-      if (generation !== this.generation) return; // the account changed while this was on its way
+      if (generation !== this.generation) return "silent"; // the account changed while this was on its way
       this.setImages(images);
-    } catch {
-      this.setStatus("No se pudo consultar las imágenes guardadas.", "error");
-      return;
+    } catch (error) {
+      if (generation !== this.generation || sessionEnded(error)) return "silent";
+      const message = errorMessage(error, "No se pudo consultar las imágenes guardadas.");
+      this.setStatus(this.images.length > 0 ? `${message} Se muestran las últimas cargadas.` : message, "error");
+      return "failed";
     }
 
     if (options.followPending) {
       const waiting = this.images.filter(isWaitingForOcr).map((image) => image.id);
       if (waiting.length > 0) this.onPendingImages?.(waiting);
     }
+    return "ok";
   }
 
   /** Applies fresh OCR state to the images already listed, without clearing the status message. */
@@ -223,6 +232,7 @@ export class UploadPanel {
     const generation = this.generation;
     let uploadedCount = 0;
     let failedCount = 0;
+    let sessionLost = false;
     const uploadedImages: UploadedImage[] = [];
     // Several loose images selected together form one batch, like a zip does.
     const looseCount = this.uploadQueue.filter((queued) => !imagesApi.isZipFile(queued)).length;
@@ -240,40 +250,59 @@ export class UploadPanel {
         if (!token) {
           failedCount += 1 + this.uploadQueue.length;
           this.uploadQueue.length = 0;
-          this.setStatus("Tu sesión expiró. Volvé a iniciar sesión.", "error");
+          sessionLost = true;
           break;
         }
 
         try {
           if (isZip) {
             const result = await imagesApi.uploadBatchZip(file, token);
+            if (generation !== this.generation) break;
             uploadedImages.push(...result.accepted);
             uploadedCount += result.accepted.length;
             failedCount += result.rejected.length;
             this.showBatchReport(file.name, result);
           } else {
-            uploadedImages.push(await imagesApi.uploadImage(file, token, selectionBatch || undefined));
+            const image = await imagesApi.uploadImage(file, token, selectionBatch || undefined);
+            if (generation !== this.generation) break;
+            uploadedImages.push(image);
             uploadedCount++;
           }
         } catch (error) {
+          if (generation !== this.generation) break;
+          if (sessionEnded(error)) {
+            sessionLost = true;
+            break;
+          }
           failedCount++;
           this.setStatus(`${file.name}: ${describeError(error)}`, "error");
         }
       }
     } finally {
-      this.processing = false;
+      if (generation === this.generation) this.processing = false;
     }
 
     if (generation !== this.generation) return; // signed out (or switched account) mid-upload
+    if (sessionLost) {
+      this.setStatus("", "neutral");
+      return;
+    }
     failedCount += this.rejectedCount;
     this.rejectedCount = 0;
 
+    let refreshed: "ok" | "failed" | "silent" = "ok";
     if (uploadedCount > 0) {
       this.onUploaded?.(uploadedImages);
-      await this.refresh();
+      refreshed = await this.refresh();
+      if (generation !== this.generation || refreshed === "silent") return;
     }
-    if (uploadedCount > 0 && failedCount === 0) {
+    if (uploadedCount > 0 && failedCount === 0 && refreshed === "ok") {
       this.setStatus(`Se cargaron ${uploadedCount} imagen(es). El OCR está procesando las etiquetas.`, "success");
+    } else if (uploadedCount > 0 && refreshed === "failed") {
+      this.setStatus(
+        `Se cargaron ${uploadedCount} imagen(es), pero no se pudo actualizar la lista. Actualizá para verlas.`,
+        "error",
+      );
     } else if (uploadedCount > 0) {
       this.setStatus(`Se cargaron ${uploadedCount}; ${failedCount} no se pudieron cargar.`, "error");
     } else if (failedCount > 0) {
@@ -302,27 +331,35 @@ export class UploadPanel {
   private async retry(image: UploadedImage): Promise<void> {
     const token = this.getAccessToken();
     if (!token || this.retrying) return;
+    const generation = this.generation;
     this.retrying = true;
+    this.renderList();
     try {
       const updated = await imagesApi.retryImage(image.id, token);
+      if (generation !== this.generation) return;
       this.replaceImages([updated]);
       this.onPendingImages?.([updated.id]);
       this.setStatus(`${image.filename}: se volvió a enviar al OCR.`, "success");
     } catch (error) {
+      if (generation !== this.generation || sessionEnded(error)) return;
       this.setStatus(`${image.filename}: ${describeError(error)}`, "error");
     } finally {
-      this.retrying = false;
-      this.renderList();
+      if (generation === this.generation) {
+        this.retrying = false;
+        this.renderList();
+      }
     }
   }
 
   private async retryAll(): Promise<void> {
     const token = this.getAccessToken();
     if (!token || this.retrying) return;
+    const generation = this.generation;
     this.retrying = true;
     this.renderList();
     try {
       const report = await imagesApi.retryFailedImages(token);
+      if (generation !== this.generation) return;
       this.replaceImages(report.images);
       if (report.images.length > 0) this.onPendingImages?.(report.images.map((image) => image.id));
       this.setStatus(
@@ -332,10 +369,13 @@ export class UploadPanel {
         report.failed > 0 ? "error" : "success",
       );
     } catch (error) {
+      if (generation !== this.generation || sessionEnded(error)) return;
       this.setStatus(describeError(error), "error");
     } finally {
-      this.retrying = false;
-      this.renderList();
+      if (generation === this.generation) {
+        this.retrying = false;
+        this.renderList();
+      }
     }
   }
 
@@ -353,15 +393,18 @@ export class UploadPanel {
   }
 
   private showPreview(file: File): void {
-    if (this.previewImage.dataset.objectUrl) {
-      URL.revokeObjectURL(this.previewImage.dataset.objectUrl);
+    try {
+      if (this.previewImage.dataset.objectUrl) {
+        URL.revokeObjectURL(this.previewImage.dataset.objectUrl);
+      }
+      const objectUrl = URL.createObjectURL(file);
+      this.previewImage.dataset.objectUrl = objectUrl;
+      this.previewImage.src = objectUrl;
+      this.previewCaption.textContent = `${file.name} · ${formatBytes(file.size)}`;
+      this.preview.hidden = false;
+    } catch {
+      this.preview.hidden = true;
     }
-
-    const objectUrl = URL.createObjectURL(file);
-    this.previewImage.dataset.objectUrl = objectUrl;
-    this.previewImage.src = objectUrl;
-    this.previewCaption.textContent = `${file.name} · ${formatBytes(file.size)}`;
-    this.preview.hidden = false;
   }
 
   private render(): void {
@@ -393,7 +436,7 @@ export class UploadPanel {
 
     const status = document.createElement("span");
     status.className = `uploaded-item-status is-${image.status}`;
-    status.textContent = image.status;
+    status.textContent = IMAGE_STATUS_LABELS[image.status];
 
     item.append(name, status, meta);
 
@@ -403,6 +446,7 @@ export class UploadPanel {
       badge.className = `uploaded-item-ocr is-${ocr.tone}`;
       badge.dataset.ocrStatus = image.ocr_status;
       badge.textContent = ocr.label;
+      // The backend diagnostic is internal: the badge keeps fixed copy instead of showing it.
       if (ocr.detail) badge.title = ocr.detail;
       item.appendChild(badge);
     }
@@ -429,7 +473,7 @@ export class UploadPanel {
     if (image.error_message) {
       const error = document.createElement("span");
       error.className = "uploaded-item-error";
-      error.textContent = image.error_message;
+      error.textContent = IMAGE_ERROR_FALLBACK;
       item.appendChild(error);
     }
 
@@ -451,35 +495,12 @@ export class UploadPanel {
   }
 }
 
+function sessionEnded(error: unknown): boolean {
+  return isSilentError(error) || classifyError(error).kind === "authentication";
+}
+
 function describeError(error: unknown): string {
-  if (error instanceof ApiHttpError) {
-    switch (error.code) {
-      case "file_too_large":
-        return "La imagen supera el límite permitido.";
-      case "invalid_request":
-        return "El archivo no es una imagen válida.";
-      case "invalid_archive":
-        return "El archivo no es un zip válido.";
-      case "empty_archive":
-        return "El zip no contiene archivos.";
-      case "too_many_files":
-        return "El zip tiene más imágenes que el máximo permitido.";
-      case "not_retryable":
-        return "Esa imagen ya fue leída o se está leyendo.";
-      case "queue_disabled":
-        return "El OCR está desactivado en este servidor.";
-      case "queue_unavailable":
-        return "El servicio de OCR no está disponible. Probá de nuevo en unos minutos.";
-      case "unauthorized":
-        return "Tu sesión expiró. Volvé a iniciar sesión.";
-      default:
-        return `La API rechazó la carga (HTTP ${error.status}).`;
-    }
-  }
-  if (error instanceof Error) {
-    return error.message;
-  }
-  return "No se pudo subir la imagen.";
+  return errorMessage(error, "No se pudo subir la imagen.");
 }
 
 function formatBytes(bytes: number): string {
