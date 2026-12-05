@@ -13,13 +13,22 @@ import { MetricsPanel } from "../../src/metrics/MetricsPanel.js";
 import { imagesApi } from "../../src/api/images.js";
 import { clearImageCache } from "../../src/results/ImageCache.js";
 import { ResultsTable, expandLabels } from "../../src/results/ResultsTable.js";
-import { issueField } from "../../src/results/status.js";
+import { describeIssue, issueField } from "../../src/results/status.js";
 import { UploadPanel } from "../../src/upload/UploadPanel.js";
 import { readsApi } from "../../src/api/reads.js";
 import { parseImageForTest } from "./parse.js";
 import { flush, imagePayload, json, mockFetch, mountApp, readPayload } from "./helpers.js";
 
 const token = () => "tok";
+
+describe("QR association reasons", () => {
+  it.each([
+    ["qr_unassociated", "No se pudo asociar el QR a una etiqueta; sus datos no se usaron para completar los campos."],
+    ["qr_association_ambiguous", "La asociación entre el QR y la etiqueta es ambigua; requiere revisión."],
+  ])("explains %s without a technical code", (code, message) => {
+    expect(describeIssue(code)).toBe(message);
+  });
+});
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

@@ -60,6 +60,8 @@ An upload only says the image was stored. What happens next is reported by the A
 
 ### Verdict of a reading
 
+Unassociated and ambiguous QR codes have explicit review reasons. Without proven label ownership, QR evidence does not complete the effective logistics fields.
+
 Each row of the results table carries the vision service's verdict, shown by `src/results/StatusBadge.ts`:
 
 | `validation_status` | Badge | Meaning |
