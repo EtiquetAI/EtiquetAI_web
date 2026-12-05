@@ -600,6 +600,25 @@ describe("the QR scanner", () => {
     expect(storage.list).not.toHaveBeenCalled();
   });
 
+  it("never presents an opaque camera payload in the list or the scanner status", async () => {
+    const scanner = new FakeScanner();
+    const storage = new FakeStorage();
+    storage.list.mockResolvedValue(['{"id":"12345678901","sender_id":123456789,"hash_code":"example"}']);
+    new App(scanner, storage);
+    await flush();
+
+    scanner.emit("https://example.test/?token=secret");
+    await flush();
+
+    const page = document.body.textContent ?? "";
+    expect(page).not.toContain("12345678901");
+    expect(page).not.toContain("sender_id");
+    expect(page).not.toContain("example.test");
+    expect(page).not.toContain("token=secret");
+    expect(document.getElementById("codesList")!.textContent).toContain("Código guardado en el detalle");
+    expect(document.getElementById("scannerStatus")!.textContent).toBe("Código detectado y guardado en el detalle.");
+  });
+
   it("only reports and lists a code once it was persisted", async () => {
     const scanner = new FakeScanner();
     const storage = new FakeStorage();
@@ -611,13 +630,13 @@ describe("the QR scanner", () => {
 
     scanner.emit("CODE-1");
     await flush();
-    expect(document.getElementById("codesList")!.textContent).not.toContain("CODE-1");
+    expect(document.getElementById("codesList")!.textContent).not.toContain("Código guardado en el detalle");
     expect(document.getElementById("scannerStatus")!.textContent).not.toContain("Código detectado");
 
     saved.resolve();
     await flush();
-    expect(document.getElementById("codesList")!.textContent).toContain("CODE-1");
-    expect(document.getElementById("scannerStatus")!.textContent).toContain("Código detectado: CODE-1");
+    expect(document.getElementById("codesList")!.textContent).toContain("Código guardado en el detalle");
+    expect(document.getElementById("scannerStatus")!.textContent).toBe("Código detectado y guardado en el detalle.");
   });
 
   it("sends one mutation for a code the camera keeps seeing", async () => {
