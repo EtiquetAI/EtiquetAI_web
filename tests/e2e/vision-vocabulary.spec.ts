@@ -39,7 +39,7 @@ test("knows which OCR states can still change", () => {
   }
 });
 
-test("explains every issue code the service emits, and passes unknown ones through", () => {
+test("explains known issue codes without exposing unknown diagnostics", () => {
   const known = [
     "no_label_detected", "ocr_failed", "qr_without_text_fields", "qr_only", "postal_code_mismatch",
     "tracking_mismatch", "postal_code_format_invalid", "tracking_format_invalid", "tracking_corrected_from_qr",
@@ -50,8 +50,8 @@ test("explains every issue code the service emits, and passes unknown ones throu
     expect(describeIssue(code), code).not.toBe(code);
   }
   expect(describeIssue("missing_codigo_postal")).toBe("Falta el campo «Código postal».");
-  expect(describeIssue("missing_something_new")).toBe("Falta el campo «something_new».");
-  expect(describeIssue("brand_new_code")).toBe("brand_new_code");
+  expect(describeIssue("missing_something_new")).toBe("Motivo no reconocido.");
+  expect(describeIssue("brand_new_code")).toBe("Motivo no reconocido.");
 });
 
 test("grades and formats confidence", () => {
@@ -73,7 +73,9 @@ test("describes each stage of the OCR for the operator", () => {
   expect(describeOcrState({ ...base, ocr_status: "done", validation_status: "REVIEW" })).toMatchObject({ tone: "warning" });
   expect(describeOcrState({ ...base, ocr_status: "done", validation_status: "REJECTED" })).toMatchObject({ label: "Sin etiqueta legible" });
   expect(describeOcrState({ ...base, ocr_status: "done" })).toMatchObject({ label: "Leída" });
-  expect(describeOcrState({ ...base, ocr_status: "failed", ocr_error: "boom" })).toMatchObject({ tone: "danger", detail: "boom" });
+  expect(describeOcrState({ ...base, ocr_status: "failed", ocr_error: "boom" })).toMatchObject({
+    tone: "danger", detail: "El OCR no pudo completar el procesamiento de esta imagen.",
+  });
   expect(describeOcrState({ ...base, ocr_status: "not_queued" })?.detail).toContain("no llegó al OCR");
   expect(describeOcrState({ ...base, ocr_status: "disabled" })).toMatchObject({ settled: true });
 });

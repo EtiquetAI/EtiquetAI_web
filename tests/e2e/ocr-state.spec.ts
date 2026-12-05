@@ -44,7 +44,11 @@ test("stops following an image as soon as the OCR gives up on it", async ({ page
   await page.locator("#imageInput").setInputFiles(pngFile);
 
   await expect(page.locator("#uploadedList")).toContainText("El OCR falló");
-  await expect(page.locator("#uploadedList .uploaded-item-ocr")).toHaveAttribute("title", "tesseract exploded");
+  await expect(page.locator("#uploadedList .uploaded-item-ocr")).toHaveAttribute(
+    "title",
+    "El OCR no pudo completar el procesamiento de esta imagen.",
+  );
+  await expect(page.locator("#uploadedList")).not.toContainText("tesseract exploded");
   await page.waitForTimeout(3500);
   expect(idsPolls(api)).toHaveLength(1);
 });
@@ -106,7 +110,8 @@ test("shows the verdict, the address and an expandable explanation for each read
   const detail = page.locator(".result-detail");
   await expect(detail).toContainText("El código postal leído no coincide con el del QR.");
   await expect(detail).toContainText("La lectura de «Destinatario» tiene poca confianza.");
-  await expect(detail).toContainText("some_future_code");
+  await expect(detail).toContainText("Motivo no reconocido.");
+  await expect(detail).not.toContainText("some_future_code");
   await expect(detail.locator(".confidence-item.is-low")).toContainText("42%");
   await expect(detail.locator(".confidence-item.is-high")).toContainText("93%");
   await expect(detail).toContainText("AR123456789|1424");

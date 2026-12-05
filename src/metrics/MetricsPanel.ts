@@ -1,3 +1,4 @@
+import { errorMessage, isSilentError } from "../api/errors.js";
 import { metricsApi, type MetricsSummary } from "../api/metrics.js";
 import { fieldLabel } from "../results/status.js";
 
@@ -41,6 +42,8 @@ export class MetricsPanel {
   private readonly period: HTMLSelectElement;
   private readonly refreshButton: HTMLButtonElement;
   private readonly getAccessToken: () => string | null;
+  /** Bumped when the account changes, so an answer meant for the previous one is dropped. */
+  private generation = 0;
   private loading = false;
 
   constructor(options: { getAccessToken: () => string | null }) {
@@ -55,27 +58,47 @@ export class MetricsPanel {
 
   /** Forgets the figures of the previous account. */
   reset(): void {
+    this.generation++;
     this.body.replaceChildren();
     this.setStatus("", false);
     this.period.value = "";
     this.loading = false;
     this.refreshButton.disabled = false;
+    this.period.disabled = false;
   }
 
   async refresh(): Promise<void> {
     const token = this.getAccessToken();
     if (token === null || this.loading) return;
+    const generation = this.generation;
     this.loading = true;
     this.refreshButton.disabled = true;
+    this.period.disabled = true;
     this.setStatus("Calculando métricas…", false);
     try {
-      this.render(await metricsApi.getMetricsSummary(token, sinceFor(this.period.value)));
+      const summary = await metricsApi.getMetricsSummary(token, sinceFor(this.period.value));
+      if (generation !== this.generation) return;
+      this.render(summary);
       this.setStatus("", false);
     } catch (error) {
-      this.setStatus(error instanceof Error ? error.message : "No se pudieron cargar las métricas.", true);
+      if (generation !== this.generation) return;
+      if (isSilentError(error)) {
+        this.setStatus("", false);
+        return;
+      }
+      const message = errorMessage(error, "No se pudieron cargar las métricas.");
+      this.setStatus(
+        this.body.childElementCount > 0
+          ? `${message} No se pudieron actualizar las métricas; se muestran las últimas cargadas.`
+          : message,
+        true,
+      );
     } finally {
-      this.loading = false;
-      this.refreshButton.disabled = false;
+      if (generation === this.generation) {
+        this.loading = false;
+        this.refreshButton.disabled = false;
+        this.period.disabled = false;
+      }
     }
   }
 

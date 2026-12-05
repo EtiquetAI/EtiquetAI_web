@@ -78,15 +78,19 @@ export const BATCH_REJECTION_MESSAGES: Record<string, string> = {
 };
 
 export function describeRejection(reason: string): string {
-  return BATCH_REJECTION_MESSAGES[reason] ?? reason;
+  return Object.prototype.hasOwnProperty.call(BATCH_REJECTION_MESSAGES, reason)
+    ? BATCH_REJECTION_MESSAGES[reason]
+    : "no se pudo procesar el archivo";
 }
 
 /** The field an issue is about, so a person can be taken to it; null when it concerns the whole reading. */
 export function issueField(code: string): string | null {
-  if (code.startsWith(MISSING_PREFIX)) return code.slice(MISSING_PREFIX.length);
-  if (code.startsWith(LOW_CONFIDENCE_PREFIX)) return code.slice(LOW_CONFIDENCE_PREFIX.length);
-  if (code.startsWith("implausible_")) return code.slice("implausible_".length);
-  if (code.startsWith("engines_disagree_")) return code.slice("engines_disagree_".length);
+  for (const prefix of [MISSING_PREFIX, LOW_CONFIDENCE_PREFIX, "implausible_", "engines_disagree_"]) {
+    if (code.startsWith(prefix)) {
+      const field = code.slice(prefix.length);
+      return Object.prototype.hasOwnProperty.call(FIELD_LABELS, field) ? field : null;
+    }
+  }
   if (code === "postal_code_mismatch" || code === "postal_code_format_invalid") return "codigo_postal";
   if (code === "tracking_mismatch" || code === "tracking_format_invalid") return "tracking";
   return null;
@@ -113,17 +117,17 @@ export function fieldLabel(field: string): string {
 }
 
 export function describeIssue(code: string): string {
-  const known = ISSUE_MESSAGES[code];
-  if (known !== undefined) {
-    return known;
+  if (Object.prototype.hasOwnProperty.call(ISSUE_MESSAGES, code)) {
+    return ISSUE_MESSAGES[code];
   }
-  if (code.startsWith(MISSING_PREFIX)) {
-    return `Falta el campo «${fieldLabel(code.slice(MISSING_PREFIX.length))}».`;
+  const field = issueField(code);
+  if (field !== null && code.startsWith(MISSING_PREFIX)) {
+    return `Falta el campo «${fieldLabel(field)}».`;
   }
-  if (code.startsWith(LOW_CONFIDENCE_PREFIX)) {
-    return `La lectura de «${fieldLabel(code.slice(LOW_CONFIDENCE_PREFIX.length))}» tiene poca confianza.`;
+  if (field !== null && code.startsWith(LOW_CONFIDENCE_PREFIX)) {
+    return `La lectura de «${fieldLabel(field)}» tiene poca confianza.`;
   }
-  return code;
+  return "Motivo no reconocido.";
 }
 
 export type ConfidenceLevel = "high" | "medium" | "low";

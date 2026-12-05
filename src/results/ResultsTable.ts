@@ -1,10 +1,12 @@
+import { errorMessage, isSilentError } from "../api/errors.js";
 import { isFilterActive, readsApi, type LabelRead, type ReadFilter, type ReviewStatus } from "../api/reads.js";
 import type { ValidationStatus } from "../api/vision.js";
 import { downloadBlob } from "../export/download.js";
 import { downloadWorkbook, sheetBytes, type SheetColumn } from "../export/xlsx.js";
 import { createResultDetail, hasDetail } from "./ResultDetail.js";
+import { describeIssue } from "./status.js";
 import { createStatusBadge } from "./StatusBadge.js";
-import { REVIEW_PRESENTATION, STATUS_PRESENTATION, describeIssue } from "./status.js";
+import { REVIEW_PRESENTATION, STATUS_PRESENTATION } from "./status.js";
 
 const QUERY_DEBOUNCE_MS = 300;
 const DEFAULT_PAGE_SIZE = 20;
@@ -44,6 +46,10 @@ export class ResultsTable {
   private readonly onCleared?: () => void;
   private rows: LabelRead[] = [];
   private readonly expanded = new Set<string>();
+  /** Whether a query for this account already succeeded, so zero rows is a real empty state. */
+  private loaded = false;
+  /** Whether the last query for this account failed, so the empty table offers a retry. */
+  private failed = false;
   private loading = false;
   private mutating = false;
   /** A redraw held back because the person was typing or in the middle of a click. */
@@ -214,6 +220,10 @@ export class ResultsTable {
       this.refreshButton.disabled = true;
       this.setStatus("Consultando la base de datos…", "neutral");
     }
+    if (!this.loaded) {
+      this.failed = false;
+      this.render();
+    }
     const generation = this.generation;
 
     try {
@@ -227,6 +237,8 @@ export class ResultsTable {
       }
       this.rows = result.reads;
       this.total = result.total;
+      this.loaded = true;
+      this.failed = false;
       this.render();
       if (this.rows.length === 0 && isFilterActive(this.filter)) {
         this.setStatus("Ninguna lectura coincide con los filtros.", "neutral");
@@ -236,13 +248,28 @@ export class ResultsTable {
         this.setStatus("", "neutral");
       }
     } catch (error) {
-      this.setStatus(error instanceof Error ? error.message : "No se pudieron cargar los resultados.", "error");
+      if (generation !== this.generation) return;
+      if (isSilentError(error)) {
+        if (!options.quiet) this.setStatus("", "neutral");
+        if (!this.loaded) this.render();
+        return;
+      }
+      this.failed = true;
+      const message = errorMessage(error, "No se pudieron cargar los resultados.");
+      if (this.loaded || this.rows.length > 0) {
+        this.setStatus(`${message} No se pudieron actualizar los resultados; se muestran los últimos cargados.`, "error");
+      } else {
+        this.setStatus(message, "error");
+        this.render();
+      }
     } finally {
-      this.loading = false;
-      this.refreshButton.disabled = this.mutating;
-      if (this.refreshQueued && generation === this.generation) {
-        this.refreshQueued = false;
-        this.refreshSoon();
+      if (generation === this.generation) {
+        this.loading = false;
+        this.refreshButton.disabled = this.mutating;
+        if (this.refreshQueued) {
+          this.refreshQueued = false;
+          this.refreshSoon();
+        }
       }
     }
   }
@@ -325,6 +352,8 @@ export class ResultsTable {
     this.generation++;
     this.rows = [];
     this.total = 0;
+    this.loaded = false;
+    this.failed = false;
     this.page = 1;
     this.pageSize = DEFAULT_PAGE_SIZE;
     this.pageSizeSelect.value = String(DEFAULT_PAGE_SIZE);
@@ -354,7 +383,9 @@ export class ResultsTable {
     this.updatePager();
     this.renderDeferred = false;
     this.body.replaceChildren();
-    this.count.textContent = `${this.rows.length} ${this.rows.length === 1 ? "etiqueta" : "etiquetas"}`;
+    this.count.textContent = this.loaded || this.rows.length > 0
+      ? `${this.rows.length} ${this.rows.length === 1 ? "etiqueta" : "etiquetas"}`
+      : "—";
     this.refreshButton.disabled = this.loading || this.mutating;
     this.exportButton.disabled = this.rows.length === 0 || this.mutating || this.exporting;
     this.csvButton.disabled = this.exporting || this.mutating;
@@ -363,10 +394,29 @@ export class ResultsTable {
 
     if (this.rows.length === 0) {
       const empty = document.createElement("tr");
-      empty.className = "table-empty";
+      empty.className = this.failed ? "table-empty is-error" : "table-empty";
       const cell = document.createElement("td");
       cell.colSpan = this.columnCount();
-      cell.textContent = "La tabla está vacía.";
+      if (this.loaded) {
+        cell.textContent = "La tabla está vacía.";
+      } else {
+        const message = document.createElement("div");
+        message.className = "table-empty-message";
+        message.textContent = this.failed
+          ? "No se pudieron cargar los resultados."
+          : this.loading
+            ? "Cargando resultados…"
+            : "Los resultados todavía no se consultaron.";
+        cell.appendChild(message);
+        if (this.failed) {
+          const retry = document.createElement("button");
+          retry.type = "button";
+          retry.className = "button button-secondary button-compact";
+          retry.textContent = "Reintentar";
+          retry.addEventListener("click", () => void this.refresh());
+          cell.appendChild(retry);
+        }
+      }
       empty.appendChild(cell);
       this.body.appendChild(empty);
       return;
@@ -401,11 +451,16 @@ export class ResultsTable {
     tr.className = "result-detail-row";
     const td = document.createElement("td");
     td.colSpan = columns;
+    const generation = this.generation;
     td.appendChild(
       createResultDetail(row, {
         getAccessToken: this.getAccessToken,
-        onSaved: (updated) => this.replaceRow(updated),
-        notify: (message, tone) => this.setStatus(message, tone),
+        onSaved: (updated) => {
+          if (generation === this.generation) this.replaceRow(updated);
+        },
+        notify: (message, tone) => {
+          if (generation === this.generation) this.setStatus(message, tone);
+        },
       }),
     );
     tr.appendChild(td);
@@ -471,17 +526,22 @@ export class ResultsTable {
   private async exportFromServer(format: "csv" | "json"): Promise<void> {
     const token = this.getAccessToken();
     if (!token || this.exporting) return;
+    const generation = this.generation;
     this.exporting = true;
     this.render();
     try {
       const file = await readsApi.exportReads(format, token, this.filter);
+      if (generation !== this.generation) return;
       downloadBlob(file.filename, file.blob);
       this.setStatus(`Archivo ${format.toUpperCase()} descargado.`, "neutral");
     } catch (error) {
-      this.setStatus(error instanceof Error ? error.message : "No se pudo generar el archivo.", "error");
+      if (generation !== this.generation || isSilentError(error)) return;
+      this.setStatus(errorMessage(error, "No se pudo generar el archivo."), "error");
     } finally {
-      this.exporting = false;
-      this.render();
+      if (generation === this.generation) {
+        this.exporting = false;
+        this.render();
+      }
     }
   }
 
@@ -507,10 +567,13 @@ export class ResultsTable {
   private async remove(row: LabelRead): Promise<void> {
     const token = this.getAccessToken();
     if (!token || this.mutating) return;
+    const generation = this.generation;
     this.mutating = true;
     this.render();
     try {
       await readsApi.deleteRead(row.id, token);
+      if (generation !== this.generation) return;
+      this.loaded = true;
       this.rows = this.rows.filter((item) => item.id !== row.id);
       this.total = Math.max(0, this.total - 1);
       this.expanded.delete(row.id);
@@ -518,10 +581,13 @@ export class ResultsTable {
       this.setStatus("Resultado borrado.", "neutral");
       this.refreshSoon(); // refill the page and correct the total
     } catch (error) {
-      this.setStatus(error instanceof Error ? error.message : "No se pudo borrar el resultado.", "error");
+      if (generation !== this.generation || isSilentError(error)) return;
+      this.setStatus(errorMessage(error, "No se pudo borrar el resultado."), "error");
     } finally {
-      this.mutating = false;
-      this.render();
+      if (generation === this.generation) {
+        this.mutating = false;
+        this.render();
+      }
     }
   }
 
@@ -531,11 +597,14 @@ export class ResultsTable {
     const confirmed = window.confirm(`¿Borrar los ${this.total} resultados guardados? Esta acción no se puede deshacer.`);
     if (!confirmed) return;
 
-    this.onCleared?.();
+    const generation = this.generation;
     this.mutating = true;
     this.render();
     try {
       await readsApi.deleteAllReads(token);
+      if (generation !== this.generation) return;
+      this.onCleared?.();
+      this.loaded = true;
       this.rows = [];
       this.total = 0;
       this.page = 1;
@@ -543,10 +612,13 @@ export class ResultsTable {
       this.render();
       this.setStatus("Se borraron todos los resultados guardados.", "neutral");
     } catch (error) {
-      this.setStatus(error instanceof Error ? error.message : "No se pudieron borrar los resultados.", "error");
+      if (generation !== this.generation || isSilentError(error)) return;
+      this.setStatus(errorMessage(error, "No se pudieron borrar los resultados."), "error");
     } finally {
-      this.mutating = false;
-      this.render();
+      if (generation === this.generation) {
+        this.mutating = false;
+        this.render();
+      }
     }
   }
 
@@ -557,19 +629,24 @@ export class ResultsTable {
       return;
     }
 
+    const generation = this.generation;
     this.exporting = true;
     this.render();
     this.setStatus("Preparando el archivo…", "neutral");
     try {
       const all = expandLabels(await readsApi.listAllReads(token, this.filter));
+      if (generation !== this.generation) return;
       const bytes = sheetBytes({ name: "Etiquetas", columns: exportColumns(), rows: all });
       downloadWorkbook(`etiquetas-${localStamp()}.xlsx`, bytes);
       this.setStatus(`Archivo generado con ${all.length} filas.`, "neutral");
-    } catch {
-      this.setStatus("No se pudo generar el archivo.", "error");
+    } catch (error) {
+      if (generation !== this.generation || isSilentError(error)) return;
+      this.setStatus(errorMessage(error, "No se pudo generar el archivo."), "error");
     } finally {
-      this.exporting = false;
-      this.render();
+      if (generation === this.generation) {
+        this.exporting = false;
+        this.render();
+      }
     }
   }
 
