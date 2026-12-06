@@ -105,9 +105,9 @@ export class App {
     }
 
     this.codesListEl.replaceChildren(
-      ...codes.map((code) => {
+      ...codes.map(() => {
         const li = document.createElement("li");
-        li.textContent = code;
+        li.textContent = "Código guardado en el detalle";
         return li;
       }),
     );
@@ -129,7 +129,7 @@ export class App {
         await saved;
       } catch {
         if (generation === this.generation) {
-          this.setScannerStatus(`Código detectado: ${code} — no se pudo guardar en el dispositivo.`);
+          this.setScannerStatus("No se pudo guardar la lectura en el dispositivo.");
         }
         return;
       }
@@ -137,14 +137,14 @@ export class App {
 
       await this.refreshList();
       if (generation !== this.generation) return;
-      this.setScannerStatus(`Código detectado: ${code}`);
+      this.setScannerStatus("Código detectado y guardado en el detalle.");
 
       if (this.onScan) {
         try {
           await this.onScan(code);
         } catch (error) {
           if (generation !== this.generation || isSilentError(error)) return;
-          this.setScannerStatus(`Código detectado: ${code} — no se pudo guardar en el servidor.`);
+          this.setScannerStatus("Código detectado y guardado en el detalle — no se pudo guardar en el servidor.");
         }
         if (generation !== this.generation) return;
       }
@@ -158,10 +158,10 @@ export class App {
           try {
             await this.reporter.report(code);
             if (generation !== this.generation) return;
-            if (this.reportStatusEl) this.reportStatusEl.textContent = `Enviado: ${code}`;
+            if (this.reportStatusEl) this.reportStatusEl.textContent = "Enviado.";
           } catch (error) {
             if (generation === this.generation && this.reportStatusEl && !isSilentError(error)) {
-              this.reportStatusEl.textContent = `No se pudo enviar ${code}. Revisá la URL.`;
+              this.reportStatusEl.textContent = "No se pudo enviar la lectura. Revisá la URL.";
             }
           }
         }

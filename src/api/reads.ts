@@ -9,6 +9,8 @@ import {
 
 export type ReadSource = "camera" | "image";
 
+const MINIMIZED_EVIDENCE = "include_evidence=false";
+
 export type ReviewStatus = "pending" | "confirmed" | "corrected";
 
 /** One field a person changed: what the OCR had and what replaced it. */
@@ -25,6 +27,10 @@ export interface ExtraLabel {
   destinatario: string | null;
   tracking: string | null;
   direccion: string | null;
+  /** Interpreted QR fields that belong to this label, when the API sends them. */
+  qr_tracking?: string;
+  qr_codigo_postal?: string;
+  /** Original evidence, only present when the diagnostic detail is requested. */
   qr_raw?: string;
   validation_status?: ValidationStatus;
   issues: string[];
@@ -55,6 +61,9 @@ export interface LabelRead {
   created_at: string;
   /** Added with version 1 of the contract. Optional so an older API still parses. */
   direccion?: string | null;
+  /** A QR was decoded. Absent or false does not mean the image has none. */
+  qr_detected?: boolean;
+  /** Original evidence, only present when the diagnostic detail is requested. */
   qr_raw?: string | null;
   qr_tracking?: string | null;
   qr_codigo_postal?: string | null;
@@ -85,20 +94,28 @@ function optionalText(value: unknown): string | null {
   return trimmed === "" ? null : trimmed;
 }
 
-function parseRead(payload: unknown): LabelRead {
+interface ParseReadOptions {
+  /** Raw QR payloads and OCR text are only kept for the explicit diagnostic detail. */
+  includeEvidence?: boolean;
+}
+
+function parseRead(payload: unknown, options: ParseReadOptions = {}): LabelRead {
   if (
     !isRecord(payload) ||
     !isNonEmptyString(payload.id) ||
-    !isNonEmptyString(payload.content) ||
     !isReadSource(payload.source) ||
-    !isNonEmptyString(payload.created_at)
+    !isNonEmptyString(payload.created_at) ||
+    (payload.content !== undefined && payload.content !== null && typeof payload.content !== "string")
   ) {
     throw new ApiResponseError();
   }
 
+  const content = typeof payload.content === "string" ? payload.content : "";
   const read: LabelRead = {
     id: payload.id,
-    content: payload.content,
+    // Content can be a raw QR payload, OCR text or a camera scan; ordinary
+    // projections drop it and only the explicitly requested diagnostic detail keeps it.
+    content: options.includeEvidence ? content : "",
     source: payload.source,
     destino: optionalText(payload.destino),
     codigo_postal: optionalText(payload.codigo_postal),
@@ -115,7 +132,17 @@ function parseRead(payload: unknown): LabelRead {
   }
 
   read.direccion = optionalText(payload.direccion);
-  read.qr_raw = optionalText(payload.qr_raw);
+  if (payload.qr_detected === true || isNonEmptyString(payload.qr_raw)) {
+    read.qr_detected = true;
+  } else if (payload.qr_detected === false) {
+    read.qr_detected = false;
+  }
+  if (options.includeEvidence) {
+    read.qr_raw = optionalText(payload.qr_raw);
+    if (isNonEmptyString(payload.ocr_text)) {
+      read.ocr_text = payload.ocr_text;
+    }
+  }
   read.qr_tracking = optionalText(payload.qr_tracking);
   read.qr_codigo_postal = optionalText(payload.qr_codigo_postal);
   read.issues = parseIssues(payload.issues);
@@ -128,9 +155,6 @@ function parseRead(payload: unknown): LabelRead {
   if (isNonEmptyString(payload.engine)) {
     read.engine = payload.engine;
   }
-  if (isNonEmptyString(payload.ocr_text)) {
-    read.ocr_text = payload.ocr_text;
-  }
 
   read.review_status = parseReviewStatus(payload.review_status);
   if (isNonEmptyString(payload.reviewed_at)) {
@@ -138,7 +162,7 @@ function parseRead(payload: unknown): LabelRead {
   }
   read.corrections = parseCorrections(payload.corrections);
   read.label_count = typeof payload.label_count === "number" && payload.label_count > 0 ? payload.label_count : 1;
-  read.extra_labels = parseExtraLabels(payload.extra_labels);
+  read.extra_labels = parseExtraLabels(payload.extra_labels, options);
 
   return read;
 }
@@ -162,7 +186,7 @@ function parseCorrections(value: unknown): Partial<Record<EditableField, FieldCo
   return corrections;
 }
 
-function parseExtraLabels(value: unknown): ExtraLabel[] {
+function parseExtraLabels(value: unknown, options: ParseReadOptions): ExtraLabel[] {
   if (!Array.isArray(value)) return [];
   return value.filter(isRecord).map((item) => ({
     destino: optionalText(item.destino),
@@ -170,7 +194,9 @@ function parseExtraLabels(value: unknown): ExtraLabel[] {
     destinatario: optionalText(item.destinatario),
     tracking: optionalText(item.tracking),
     direccion: optionalText(item.direccion),
-    ...(isNonEmptyString(item.qr_raw) ? { qr_raw: item.qr_raw } : {}),
+    ...(isNonEmptyString(item.qr_tracking) ? { qr_tracking: item.qr_tracking } : {}),
+    ...(isNonEmptyString(item.qr_codigo_postal) ? { qr_codigo_postal: item.qr_codigo_postal } : {}),
+    ...(options.includeEvidence && isNonEmptyString(item.qr_raw) ? { qr_raw: item.qr_raw } : {}),
     ...(parseValidationStatus(item.validation_status) ? { validation_status: parseValidationStatus(item.validation_status) } : {}),
     issues: parseIssues(item.issues),
   }));
@@ -191,14 +217,15 @@ export function isFilterActive(filter: ReadFilter | undefined): boolean {
 }
 
 export async function listReads(accessToken: string, filter?: ReadFilter): Promise<LabelRead[]> {
-  const query = filterQuery(filter);
-  const response = await authorizedRequest(`/api/v1/reads${query ? `?${query}` : ""}`, accessToken, { method: "GET" });
+  const params = new URLSearchParams(filterQuery(filter));
+  params.set("include_evidence", "false");
+  const response = await authorizedRequest(`/api/v1/reads?${params.toString()}`, accessToken, { method: "GET" });
   const payload: unknown = await readJson(response);
 
   if (!Array.isArray(payload)) {
     throw new ApiResponseError();
   }
-  return payload.map(parseRead);
+  return payload.map((item) => parseRead(item));
 }
 
 export interface ReadPage {
@@ -217,6 +244,7 @@ export async function listReadsPage(
   page: { limit: number; offset: number },
 ): Promise<ReadPage> {
   const params = new URLSearchParams(filterQuery(filter));
+  params.set("include_evidence", "false");
   params.set("limit", String(page.limit));
   params.set("offset", String(page.offset));
   const response = await authorizedRequest(`/api/v1/reads?${params.toString()}`, accessToken, { method: "GET" });
@@ -224,7 +252,7 @@ export async function listReadsPage(
   if (!Array.isArray(payload)) {
     throw new ApiResponseError();
   }
-  const reads = payload.map(parseRead);
+  const reads = payload.map((item) => parseRead(item));
   const header = Number(response.headers.get("X-Total-Count"));
   return { reads, total: Number.isFinite(header) && response.headers.has("X-Total-Count") ? header : page.offset + reads.length };
 }
@@ -243,17 +271,17 @@ export async function listAllReads(accessToken: string, filter?: ReadFilter): Pr
 
 export async function listReadsForImages(imageIDs: string[], accessToken: string): Promise<LabelRead[]> {
   if (imageIDs.length === 0 || imageIDs.length > 100) return [];
-  const query = new URLSearchParams({ image_ids: imageIDs.join(",") });
+  const query = new URLSearchParams({ image_ids: imageIDs.join(","), include_evidence: "false" });
   const response = await authorizedRequest(`/api/v1/reads?${query.toString()}`, accessToken, { method: "GET" });
   const payload: unknown = await readJson(response);
   if (!Array.isArray(payload)) {
     throw new ApiResponseError();
   }
-  return payload.map(parseRead);
+  return payload.map((item) => parseRead(item));
 }
 
 export async function createRead(content: string, accessToken: string): Promise<LabelRead> {
-  const response = await authorizedRequest("/api/v1/reads", accessToken, {
+  const response = await authorizedRequest(`/api/v1/reads?${MINIMIZED_EVIDENCE}`, accessToken, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content }),
@@ -264,12 +292,22 @@ export async function createRead(content: string, accessToken: string): Promise<
 
 /** A person corrects fields and/or confirms the read. An empty string clears a field. */
 export async function updateRead(id: string, changes: ReadChanges, accessToken: string): Promise<LabelRead> {
-  const response = await authorizedRequest(`/api/v1/reads/${encodeURIComponent(id)}`, accessToken, {
+  const response = await authorizedRequest(`/api/v1/reads/${encodeURIComponent(id)}?${MINIMIZED_EVIDENCE}`, accessToken, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(changes),
   });
   return parseRead(await readJson(response));
+}
+
+/** The original evidence of one read, fetched only when the diagnostic detail is opened. */
+export async function fetchReadEvidence(id: string, accessToken: string, signal?: AbortSignal): Promise<LabelRead> {
+  const response = await authorizedRequest(
+    `/api/v1/reads/${encodeURIComponent(id)}?include_evidence=true`,
+    accessToken,
+    { method: "GET", signal },
+  );
+  return parseRead(await readJson(response), { includeEvidence: true });
 }
 
 export interface ExportedFile {
@@ -305,6 +343,7 @@ export const readsApi = {
   listReadsForImages,
   createRead,
   updateRead,
+  fetchReadEvidence,
   exportReads,
   deleteRead,
   deleteAllReads,

@@ -1,5 +1,5 @@
-import { errorMessage, isSilentError } from "../api/errors.js";
-import type { EditableField, ExtraLabel, LabelRead } from "../api/reads.js";
+import { ApiHttpError, classifyError, errorMessage, isSilentError } from "../api/errors.js";
+import { readsApi, type EditableField, type ExtraLabel, type LabelRead } from "../api/reads.js";
 import { loadImageUrl } from "./ImageCache.js";
 import { createReviewForm } from "./ReviewForm.js";
 import { createStatusBadge } from "./StatusBadge.js";
@@ -34,6 +34,18 @@ export function createResultDetail(row: LabelRead, options?: DetailOptions): HTM
     detail.appendChild(reviewSection(row, options));
   }
 
+  const logistics = logisticsSummary(row);
+  detail.appendChild(
+    section(
+      "Datos logísticos efectivos",
+      logistics.length > 0 ? definitionList(logistics) : paragraph("No se reconocieron campos logísticos."),
+    ),
+  );
+
+  if (row.source === "camera") {
+    detail.appendChild(section("Lectura de cámara", cameraReading()));
+  }
+
   const extras = row.extra_labels ?? [];
   if ((row.label_count ?? 1) > 1) {
     detail.appendChild(section(`Etiquetas en la imagen (${row.label_count})`, extraLabelList(row, extras), true));
@@ -58,9 +70,11 @@ export function createResultDetail(row: LabelRead, options?: DetailOptions): HTM
     detail.appendChild(section("Confianza de lectura", confidenceList(confidence)));
   }
 
-  const qr = qrSummary(row);
+  const qr = qrInterpreted(row);
   if (qr.length > 0) {
-    detail.appendChild(section("Código QR", definitionList(qr)));
+    detail.appendChild(section("QR interpretado", definitionList(qr)));
+  } else if (row.qr_detected === true) {
+    detail.appendChild(section("QR interpretado", paragraph("Se leyó un QR sin campos logísticos interpretables.")));
   }
 
   const origin: Array<[string, string]> = [];
@@ -70,34 +84,144 @@ export function createResultDetail(row: LabelRead, options?: DetailOptions): HTM
     detail.appendChild(section("Origen", definitionList(origin)));
   }
 
-  if (row.ocr_text) {
-    detail.appendChild(section("Texto leído", rawText(row.ocr_text)));
+  if (hasEvidence(row)) {
+    detail.appendChild(evidenceSection(row, options));
   }
 
-  if (detail.childElementCount === 0) {
-    detail.appendChild(paragraph("No hay más detalles para este resultado."));
-  }
   return detail;
 }
 
+/** Every kind of read has at least the effective fields, the camera reading or the evidence section. */
 export function hasDetail(row: LabelRead): boolean {
-  return (
-    row.source === "image" ||
-    (row.label_count ?? 1) > 1 ||
-    (row.issues?.length ?? 0) > 0 ||
-    Object.keys(row.confidence ?? {}).length > 0 ||
-    row.validation_status !== undefined ||
-    Boolean(row.qr_raw) ||
-    Boolean(row.ocr_text)
-  );
+  return row.source === "image" || row.source === "camera";
 }
 
-function qrSummary(row: LabelRead): Array<[string, string]> {
+function logisticsSummary(row: LabelRead): Array<[string, string]> {
+  const entries: Array<[string, string | null | undefined]> = [
+    [fieldLabel("destino"), row.destino],
+    [fieldLabel("codigo_postal"), row.codigo_postal],
+    [fieldLabel("destinatario"), row.destinatario],
+    [fieldLabel("direccion"), row.direccion],
+    [fieldLabel("tracking"), row.tracking],
+  ];
+  return entries.flatMap(([label, value]) => (value ? [[label, value] as [string, string]] : []));
+}
+
+function qrInterpreted(row: LabelRead): Array<[string, string]> {
   const entries: Array<[string, string]> = [];
-  if (row.qr_raw) entries.push(["Contenido", row.qr_raw]);
-  if (row.qr_tracking) entries.push([fieldLabel("tracking"), row.qr_tracking]);
-  if (row.qr_codigo_postal) entries.push([fieldLabel("codigo_postal"), row.qr_codigo_postal]);
+  if (row.qr_tracking) entries.push(["Tracking leído del QR", row.qr_tracking]);
+  if (row.qr_codigo_postal) entries.push(["Código postal leído del QR", row.qr_codigo_postal]);
   return entries;
+}
+
+function cameraReading(): HTMLElement {
+  return paragraph("Se escaneó un código con la cámara. El contenido original está disponible en la evidencia diagnóstica.");
+}
+
+function hasEvidence(row: LabelRead): boolean {
+  return row.source === "image" || row.source === "camera";
+}
+
+function evidenceSection(row: LabelRead, options?: DetailOptions): HTMLDetailsElement {
+  const details = document.createElement("details");
+  details.className = "result-detail-section is-wide result-evidence";
+
+  const summary = document.createElement("summary");
+  summary.className = "result-evidence-summary";
+  summary.textContent = "Evidencia original (diagnóstico)";
+
+  const body = document.createElement("div");
+  body.className = "result-evidence-body";
+  body.appendChild(
+    paragraph("Se carga solo al abrir esta sección. Puede contener información sensible y no se incluye en la tabla ni en la exportación."),
+  );
+  details.append(summary, body);
+
+  let loading = false;
+  let loaded = false;
+  let generation = 0;
+  let controller: AbortController | null = null;
+
+  async function load(): Promise<void> {
+    if (loading || loaded) return;
+    if (options === undefined) {
+      body.replaceChildren(paragraph("La evidencia original no está disponible en esta vista."));
+      loaded = true;
+      return;
+    }
+    const token = options.getAccessToken();
+    if (token === null) return;
+
+    const current = ++generation;
+    controller = new AbortController();
+    loading = true;
+    body.replaceChildren(paragraph("Cargando evidencia original…"));
+    try {
+      const evidence = await readsApi.fetchReadEvidence(row.id, token, controller.signal);
+      if (current !== generation || !details.isConnected || !details.open) return;
+      renderEvidence(body, evidence);
+      loaded = true;
+    } catch (error) {
+      if (current !== generation || !details.isConnected || !details.open) return;
+      if (isSilentError(error)) {
+        body.replaceChildren();
+        return;
+      }
+      body.replaceChildren(paragraph(evidenceError(error)));
+    } finally {
+      if (current === generation) {
+        loading = false;
+        controller = null;
+      }
+    }
+  }
+
+  details.addEventListener("toggle", () => {
+    if (details.open) {
+      void load();
+      return;
+    }
+    generation++;
+    loading = false;
+    controller?.abort();
+    controller = null;
+  });
+  return details;
+}
+
+function evidenceError(error: unknown): string {
+  if (error instanceof ApiHttpError && (error.status === 404 || error.status === 405)) {
+    return "Esta versión del servidor no expone la evidencia original.";
+  }
+  if (classifyError(error).kind === "not-found") {
+    return "Esta versión del servidor no expone la evidencia original.";
+  }
+  return errorMessage(error, "No se pudo cargar la evidencia original.");
+}
+
+function renderEvidence(body: HTMLElement, evidence: LabelRead): void {
+  const blocks: Array<[string, string]> = [];
+  if (evidence.qr_raw) blocks.push(["Payload QR original", evidence.qr_raw]);
+  if (evidence.ocr_text) blocks.push(["Texto OCR original", evidence.ocr_text]);
+  if (evidence.content && evidence.content !== evidence.qr_raw && evidence.content !== evidence.ocr_text) {
+    blocks.push([evidence.source === "camera" ? "Código escaneado original" : "Contenido original de la lectura", evidence.content]);
+  }
+  if (blocks.length === 0) {
+    body.replaceChildren(paragraph("No hay evidencia original para esta lectura."));
+    return;
+  }
+
+  const note = paragraph("Contenido original, solo para diagnóstico.");
+  const elements = blocks.map(([title, text]) => {
+    const wrapper = document.createElement("div");
+    wrapper.className = "result-evidence-block";
+    const heading = document.createElement("h5");
+    heading.className = "result-detail-title";
+    heading.textContent = title;
+    wrapper.append(heading, rawText(text));
+    return wrapper;
+  });
+  body.replaceChildren(note, ...elements);
 }
 
 /** `wide` sections take the whole width of the detail instead of one narrow column of its grid. */
@@ -262,14 +386,35 @@ function extraLabelList(row: LabelRead, extras: ExtraLabel[]): HTMLElement {
 
   const first = document.createElement("li");
   first.className = "label-list-item is-main";
-  first.append(labelSummary("Etiqueta 1 (la de la tabla)", row.destinatario, row.direccion, row.codigo_postal, row.destino, row.tracking), createStatusBadge(row.validation_status));
+  first.append(
+    labelSummary(
+      "Etiqueta 1 (la de la tabla)",
+      row.destinatario,
+      row.direccion,
+      row.codigo_postal,
+      row.destino,
+      row.tracking,
+      row.qr_tracking,
+      row.qr_codigo_postal,
+    ),
+    createStatusBadge(row.validation_status),
+  );
   list.appendChild(first);
 
   extras.forEach((extra, index) => {
     const item = document.createElement("li");
     item.className = "label-list-item";
     item.append(
-      labelSummary(`Etiqueta ${index + 2}`, extra.destinatario, extra.direccion, extra.codigo_postal, extra.destino, extra.tracking),
+      labelSummary(
+        `Etiqueta ${index + 2}`,
+        extra.destinatario,
+        extra.direccion,
+        extra.codigo_postal,
+        extra.destino,
+        extra.tracking,
+        extra.qr_tracking,
+        extra.qr_codigo_postal,
+      ),
       createStatusBadge(extra.validation_status),
     );
     list.appendChild(item);
@@ -284,6 +429,8 @@ function labelSummary(
   codigoPostal: string | null | undefined,
   destino: string | null | undefined,
   tracking: string | null | undefined,
+  qrTracking?: string | null,
+  qrCodigoPostal?: string | null,
 ): HTMLElement {
   const block = document.createElement("div");
   block.className = "label-summary";
@@ -293,6 +440,16 @@ function labelSummary(
   const place = [codigoPostal, destino].filter(Boolean).join(" ");
   text.textContent = [destinatario, direccion, place, tracking].filter(Boolean).join(" · ") || "Sin datos legibles";
   block.append(name, text);
+
+  const qrFields = [qrTracking ? `tracking ${qrTracking}` : "", qrCodigoPostal ? `código postal ${qrCodigoPostal}` : ""]
+    .filter(Boolean)
+    .join(" · ");
+  if (qrFields) {
+    const qr = document.createElement("span");
+    qr.className = "label-summary-qr";
+    qr.textContent = `QR: ${qrFields}`;
+    block.appendChild(qr);
+  }
   return block;
 }
 

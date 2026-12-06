@@ -46,6 +46,8 @@ const ISSUE_MESSAGES: Record<string, string> = {
   ocr_failed: "El OCR no pudo procesar la imagen.",
   qr_without_text_fields: "Solo se pudo leer el código QR.",
   qr_only: "Solo se pudo leer el código QR; el OCR no encontró una etiqueta.",
+  qr_unassociated: "No se pudo asociar el QR a una etiqueta; sus datos no se usaron para completar los campos.",
+  qr_association_ambiguous: "La asociación entre el QR y la etiqueta es ambigua; requiere revisión.",
   postal_code_mismatch: "El código postal leído no coincide con el del QR.",
   tracking_mismatch: "El tracking leído no coincide con el del QR.",
   postal_code_format_invalid: "El código postal no tiene un formato válido.",

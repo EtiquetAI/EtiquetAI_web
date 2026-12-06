@@ -91,8 +91,13 @@ test("resumes following images that were still waiting when the session started"
   expect(idsPolls(api).length).toBeGreaterThanOrEqual(2);
 });
 
-test("shows the verdict, the address and an expandable explanation for each reading", async ({ page, api }) => {
+test("shows the verdict, the address and a collapsed explanation for each reading", async ({ page, api }) => {
   api.reads = [{ ...reviewRead }];
+  let evidenceQuery: string | null = null;
+  await page.route(/\/api\/v1\/reads\/read-test\?include_evidence=true$/, (route) => {
+    evidenceQuery = new URL(route.request().url()).searchParams.get("include_evidence");
+    return route.fulfill({ status: 200, json: reviewRead });
+  });
   await restoreSession(page);
   await page.getByRole("button", { name: "Resultados", exact: true }).click();
 
@@ -114,11 +119,76 @@ test("shows the verdict, the address and an expandable explanation for each read
   await expect(detail).not.toContainText("some_future_code");
   await expect(detail.locator(".confidence-item.is-low")).toContainText("42%");
   await expect(detail.locator(".confidence-item.is-high")).toContainText("93%");
-  await expect(detail).toContainText("AR123456789|1424");
-  await expect(detail).toContainText("DESTINATARIO: ANA TEST");
+  await expect(detail).toContainText("Datos logísticos");
+  await expect(detail).toContainText("QR interpretado");
+  await expect(detail).not.toContainText("AR123456789|1424");
+  await expect(detail).not.toContainText("DESTINATARIO: ANA TEST");
+
+  const evidence = detail.locator("details.result-evidence");
+  await expect(evidence).toHaveJSProperty("open", false);
+  await evidence.locator("summary").click();
+  await expect(evidence).toContainText("AR123456789|1424");
+  await expect(evidence).toContainText("DESTINATARIO: ANA TEST");
+  expect(evidenceQuery).toBe("true");
 
   await page.getByRole("button", { name: "Ocultar detalle del resultado 1", exact: true }).click();
   await expect(page.locator("#resultsTableBody").getByRole("row")).toHaveCount(1);
+});
+
+test("never exposes an anonymized unknown JSON payload in the list, the table or hidden attributes", async ({ page, api }) => {
+  const payload = '{"id":"12345678901","sender_id":123456789,"hash_code":"hash-example","security_digit":"0"}';
+  api.images = [{
+    id: "image-test", filename: "label.png", mime_type: "image/png", size_bytes: 68,
+    status: "processed", created_at: ocrRead.created_at, ocr_status: "done", validation_status: "REVIEW",
+    qr_content: payload,
+  } as unknown as (typeof api.images)[number]];
+  const unknownRead = {
+    ...ocrRead,
+    content: payload,
+    qr_raw: payload,
+    ocr_text: "OCR-ORIGINAL-SECRET",
+    destino: null,
+    codigo_postal: null,
+    destinatario: null,
+    tracking: null,
+    direccion: null,
+    validation_status: "REVIEW",
+    issues: ["qr_only"],
+    qr_detected: true,
+  } as unknown as LabelRead;
+  api.reads = [unknownRead];
+  await page.route(/\/api\/v1\/reads\/read-test\?include_evidence=true$/, (route) =>
+    route.fulfill({ status: 200, json: unknownRead }));
+  await restoreSession(page);
+
+  await page.getByRole("button", { name: "Ingresar imagen", exact: true }).click();
+  const list = page.locator("#uploadedList");
+  await expect(list).toContainText("QR detectado");
+  await expect(list).toContainText("Almacenada");
+  await expect(list).not.toContainText(payload);
+  await expect(list).not.toContainText("hash-example");
+  await expect(page.locator('[title*="hash-example"], [aria-label*="hash-example"]')).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Resultados", exact: true }).click();
+  const body = page.locator("#resultsTableBody");
+  await expect(body.getByRole("row")).toHaveCount(1);
+  await expect(body).not.toContainText(payload);
+  await expect(body).not.toContainText("OCR-ORIGINAL-SECRET");
+  await expect(page.locator("#resultsTableBody .col-content")).toHaveText("—");
+  await expect(page.locator('[title*="hash-example"], [aria-label*="hash-example"]')).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Ver detalle del resultado 1", exact: true }).click();
+  const detail = page.locator(".result-detail");
+  await expect(detail).toContainText("Datos logísticos");
+  await expect(detail).toContainText("QR interpretado");
+  await expect(detail).not.toContainText(payload);
+  await expect(detail).not.toContainText("OCR-ORIGINAL-SECRET");
+  const evidence = detail.locator("details.result-evidence");
+  await expect(evidence).toHaveJSProperty("open", false);
+  await evidence.locator("summary").click();
+  await expect(evidence).toContainText(payload);
+  await expect(evidence).toContainText("OCR-ORIGINAL-SECRET");
+  await expect(body.locator("tr").first()).not.toContainText(payload);
 });
 
 test("shows no verdict for a reading nobody has judged, yet lets a person open it to review", async ({ page, api }) => {
@@ -164,8 +234,10 @@ test("puts the verdict, the address and the reasons in the Excel export", async 
     "Revisar",
     "Av. Rivadavia 4521",
     "El código postal leído no coincide con el del QR.",
-    "AR123456789|1424",
   ]) {
     expect(workbook, expected).toContain(expected);
   }
+  expect(workbook).not.toContain("AR123456789|1424");
+  expect(workbook).not.toContain("DESTINATARIO: ANA TEST");
+  expect(workbook).not.toContain(">QR<");
 });
