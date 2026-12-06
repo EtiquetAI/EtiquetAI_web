@@ -11,7 +11,7 @@ export interface UploadBatchOption {
 const batchDate = new Intl.DateTimeFormat("es-AR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 const IMAGE_STATUS_LABELS: Record<ImageStatus, string> = {
   pending: "Pendiente",
-  processed: "Procesada",
+  processed: "Almacenada",
   failed: "Fallida",
 };
 const IMAGE_ERROR_FALLBACK = "No se pudo procesar esta imagen.";
@@ -437,6 +437,9 @@ export class UploadPanel {
     const status = document.createElement("span");
     status.className = `uploaded-item-status is-${image.status}`;
     status.textContent = IMAGE_STATUS_LABELS[image.status];
+    if (image.status === "processed") {
+      status.title = "La imagen se guardó. El OCR y su veredicto se informan por separado.";
+    }
 
     item.append(name, status, meta);
 
@@ -462,11 +465,12 @@ export class UploadPanel {
       item.appendChild(retry);
     }
 
-    if (image.qr_content) {
+    if (image.qr_detected === true) {
       const content = document.createElement("span");
       content.className = "uploaded-item-qr";
-      content.textContent = image.qr_content;
-      content.title = image.qr_content;
+      content.textContent = "QR detectado";
+      content.title = "Se decodificó un QR; el contenido no se muestra en esta lista.";
+      content.dataset.qr = "detected";
       item.appendChild(content);
     }
 

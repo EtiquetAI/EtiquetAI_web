@@ -1,5 +1,5 @@
 import { errorMessage, isSilentError } from "../api/errors.js";
-import { isFilterActive, readsApi, type LabelRead, type ReadFilter, type ReviewStatus } from "../api/reads.js";
+import { isFilterActive, readsApi, type ExtraLabel, type LabelRead, type ReadFilter, type ReviewStatus } from "../api/reads.js";
 import type { ValidationStatus } from "../api/vision.js";
 import { downloadBlob } from "../export/download.js";
 import { downloadWorkbook, sheetBytes, type SheetColumn } from "../export/xlsx.js";
@@ -488,7 +488,7 @@ export class ResultsTable {
     tr.appendChild(cell("col-destinatario", row.destinatario ?? "—"));
     tr.appendChild(cell("col-direccion", row.direccion ?? "—", row.direccion ?? undefined));
     tr.appendChild(cell("col-tracking", row.tracking ?? "—"));
-    tr.appendChild(cell("col-content", row.content, row.content));
+    tr.appendChild(contentCell(row));
 
     const sourceCell = document.createElement("td");
     sourceCell.className = "col-source";
@@ -695,6 +695,13 @@ function createReviewBadge(status: ReviewStatus | undefined): HTMLElement {
   return badge;
 }
 
+function contentCell(row: LabelRead): HTMLTableCellElement {
+  const td = document.createElement("td");
+  td.className = "col-content";
+  td.textContent = row.source === "camera" ? "Código en el detalle" : "—";
+  return td;
+}
+
 function cell(className: string, text: string, title?: string): HTMLTableCellElement {
   const td = document.createElement("td");
   td.className = className;
@@ -716,28 +723,36 @@ function safeDate(iso: string): string {
 /**
  * One row per label: a sheet of six labels is one read in the table but six lines in a file,
  * otherwise an export would silently drop five of them. Extra rows are told apart by an id
- * ending in `#<position>`.
+ * ending in `#<position>`. Each row carries only the fields that belong to its own label:
+ * the main label's QR, content and OCR evidence are never inherited.
  */
 export function expandLabels(rows: LabelRead[]): LabelRead[] {
-  return rows.flatMap((row) => [
-    row,
-    ...(row.extra_labels ?? []).map(
-      (extra, index): LabelRead => ({
-        ...row,
-        id: `${row.id}#${index + 2}`,
-        destinatario: extra.destinatario,
-        direccion: extra.direccion,
-        codigo_postal: extra.codigo_postal,
-        destino: extra.destino,
-        tracking: extra.tracking,
-        validation_status: extra.validation_status,
-        issues: extra.issues,
-        review_status: "pending",
-        corrections: {},
-        extra_labels: [],
-      }),
-    ),
-  ]);
+  return rows.flatMap((row) => [row, ...(row.extra_labels ?? []).map((extra, index) => extraLabelRow(row, extra, index))]);
+}
+
+function extraLabelRow(row: LabelRead, extra: ExtraLabel, index: number): LabelRead {
+  return {
+    id: `${row.id}#${index + 2}`,
+    content: "",
+    source: row.source,
+    filename: row.filename,
+    image_id: row.image_id,
+    destino: extra.destino,
+    codigo_postal: extra.codigo_postal,
+    destinatario: extra.destinatario,
+    tracking: extra.tracking,
+    direccion: extra.direccion,
+    created_at: row.created_at,
+    qr_detected: Boolean(extra.qr_tracking || extra.qr_codigo_postal || extra.qr_raw),
+    ...(extra.qr_tracking ? { qr_tracking: extra.qr_tracking } : {}),
+    ...(extra.qr_codigo_postal ? { qr_codigo_postal: extra.qr_codigo_postal } : {}),
+    validation_status: extra.validation_status,
+    issues: extra.issues,
+    review_status: "pending",
+    corrections: {},
+    label_count: row.label_count,
+    extra_labels: [],
+  };
 }
 
 function labelPosition(row: LabelRead): string {
@@ -758,8 +773,6 @@ function exportColumns(): SheetColumn<LabelRead>[] {
     { header: "Destinatario", width: 28, value: (row) => row.destinatario ?? "" },
     { header: "Dirección", width: 34, value: (row) => row.direccion ?? "" },
     { header: "Tracking", width: 18, value: (row) => row.tracking ?? "" },
-    { header: "QR", width: 26, value: (row) => row.qr_raw ?? "" },
-    { header: "Contenido", width: 52, value: (row) => row.content },
     { header: "Origen", width: 14, value: (row) => (row.source === "image" ? "Imagen" : "Cámara") },
     { header: "Archivo", width: 30, value: (row) => row.filename ?? "" },
     { header: "Etiqueta", width: 12, value: labelPosition },

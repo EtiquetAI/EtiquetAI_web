@@ -46,8 +46,8 @@ describe("reads api", () => {
     await readsApi.listReads("t");
     await readsApi.listReads("t", { validation: "REVIEW", review: "pending", batchId: "b-1", query: "  gomez " });
 
-    expect(calls[0].query.toString()).toBe("");
-    expect(Object.fromEntries(calls[1].query)).toEqual({ validation_status: "REVIEW", review_status: "pending", batch_id: "b-1", q: "gomez" });
+    expect(calls[0].query.toString()).toBe("include_evidence=false");
+    expect(Object.fromEntries(calls[1].query)).toEqual({ validation_status: "REVIEW", review_status: "pending", batch_id: "b-1", q: "gomez", include_evidence: "false" });
     expect(isFilterActive({})).toBe(false);
     expect(filterQuery({ query: "   " })).toBe("");
   });
